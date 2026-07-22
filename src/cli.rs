@@ -18,8 +18,9 @@ use crate::evaluator::{
 use crate::exit_codes::{EXIT_DENIED, EXIT_WARNING};
 use crate::highlight::{HighlightSpan, format_highlighted_command, should_use_color};
 use crate::history::{
-    ExportOptions, HistoryDb, HistoryStats, InteractiveAllowlistAuditEntry,
+    ExportOptions, HistoryDb, HistorySpool, HistoryStats, InteractiveAllowlistAuditEntry,
     InteractiveAllowlistOptionType, Outcome, SuggestionAction, SuggestionAuditEntry,
+    resolve_database_path,
 };
 use crate::interactive::{
     AllowlistScope, InteractiveConfig, InteractiveResult, check_interactive_available,
@@ -1232,6 +1233,22 @@ pub enum HistoryAction {
         /// Compress the backup with gzip
         #[arg(long, short = 'z')]
         compress: bool,
+    },
+
+    /// Show durable history spool state without opening SQLite
+    #[command(name = "spool-status")]
+    SpoolStatus {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Replay every durable pending event into SQLite
+    #[command(name = "replay-spool")]
+    ReplaySpool {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -3953,8 +3970,8 @@ fn log_interactive_allowlist_audit_event(
         return Ok(());
     }
 
-    let db_path = config.history.expanded_database_path();
-    let db = HistoryDb::open(db_path)?;
+    let db_path = resolve_database_path(&config.history).unwrap_or_else(HistoryDb::default_path);
+    let (db, _replay_guard) = open_drained_history_db(db_path, true)?;
 
     let cwd = std::env::current_dir()
         .ok()
@@ -3974,6 +3991,23 @@ fn log_interactive_allowlist_audit_event(
 
     let _ = db.log_interactive_allowlist_audit(&entry)?;
     Ok(())
+}
+
+fn open_drained_history_db(
+    db_path: std::path::PathBuf,
+    writable: bool,
+) -> Result<(HistoryDb, Option<crate::history::HistoryReplayGuard>), crate::history::HistoryError> {
+    let spool = HistorySpool::for_db(db_path.clone());
+    if !writable && db_path.exists() && spool.pending_count()? == 0 {
+        return Ok((HistoryDb::open_read_only(Some(db_path))?, None));
+    }
+    let (_report, replay_guard) = spool.drain_all_and_acquire_guard()?;
+    let db = if writable || !db_path.exists() {
+        HistoryDb::open_replay_locked(db_path)?
+    } else {
+        HistoryDb::open_read_only(Some(db_path))?
+    };
+    Ok((db, Some(replay_guard)))
 }
 
 fn resolve_mode_for_cli(
@@ -7564,10 +7598,10 @@ fn handle_stats_rules(
     use crate::history::HistoryDb;
     use chrono::{Duration, Utc};
 
-    // Open history database
-    let db_path = config.history.expanded_database_path();
-    let db = match HistoryDb::open(db_path) {
-        Ok(db) => db,
+    // Drain durable events when present, then use one consistent SQLite snapshot.
+    let db_path = resolve_database_path(&config.history).unwrap_or_else(HistoryDb::default_path);
+    let (db, _replay_guard) = match open_drained_history_db(db_path, false) {
+        Ok(snapshot) => snapshot,
         Err(err) => {
             if matches!(cmd.format, StatsFormat::Json) {
                 // Output empty metrics for JSON format
@@ -8030,11 +8064,17 @@ fn handle_suggest_allowlist_command(
     } else {
         cmd.format
     };
+    let force_non_interactive = robot_mode
+        || cmd.non_interactive
+        || std::env::var("DCG_NON_INTERACTIVE").is_ok()
+        || std::env::var("CI").is_ok();
+    let needs_history_write = cmd.apply.is_some()
+        || (matches!(effective_format, SuggestFormat::Text) && !force_non_interactive);
 
-    // Open history database
-    let db_path = config.history.expanded_database_path();
-    let db = match HistoryDb::open(db_path) {
-        Ok(db) => db,
+    // Drain durable events when present, then use one consistent SQLite snapshot.
+    let db_path = resolve_database_path(&config.history).unwrap_or_else(HistoryDb::default_path);
+    let (db, _replay_guard) = match open_drained_history_db(db_path, needs_history_write) {
+        Ok(snapshot) => snapshot,
         Err(err) => {
             if matches!(effective_format, SuggestFormat::Json) {
                 // Output empty array for JSON format
@@ -8160,10 +8200,6 @@ fn handle_suggest_allowlist_command(
             output_suggestions_json(&suggestions)?;
         }
         SuggestFormat::Text => {
-            let force_non_interactive = robot_mode
-                || cmd.non_interactive
-                || std::env::var("DCG_NON_INTERACTIVE").is_ok()
-                || std::env::var("CI").is_ok();
             if force_non_interactive {
                 // Non-interactive mode: no writes to database
                 output_suggestions_text(&suggestions);
@@ -8635,14 +8671,58 @@ fn handle_history_command(
     config: &Config,
     action: HistoryAction,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let db_path = config.history.expanded_database_path();
-    let db = match HistoryDb::open(db_path) {
-        Ok(db) => db,
-        Err(err) => {
-            println!("Error opening history database: {err}");
+    let db_path = resolve_database_path(&config.history).unwrap_or_else(HistoryDb::default_path);
+    let spool = HistorySpool::for_db(db_path.clone());
+
+    match &action {
+        HistoryAction::SpoolStatus { json } => {
+            let pending = spool.pending_count()?;
+            let quarantine = spool.quarantine_count()?;
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "path": spool.root(),
+                        "pending": pending,
+                        "quarantine": quarantine,
+                    }))?
+                );
+            } else {
+                println!("History spool: {}", spool.root().display());
+                println!("Pending events: {pending}");
+                println!("Quarantined events: {quarantine}");
+            }
             return Ok(());
         }
-    };
+        HistoryAction::ReplaySpool { json } => {
+            let report = spool.drain_all()?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if report.lock_busy {
+                println!(
+                    "Another process is replaying history; {} events pending",
+                    report.pending
+                );
+            } else {
+                println!("Materialized events: {}", report.materialized);
+                println!("Quarantined events: {}", report.quarantined);
+                println!(
+                    "Discarded incomplete temp files: {}",
+                    report.discarded_temporary
+                );
+                println!("Deferred future-version events: {}", report.deferred);
+                println!("Pending events: {}", report.pending);
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let needs_write_access = matches!(
+        &action,
+        HistoryAction::Prune { .. } | HistoryAction::Backup { .. } | HistoryAction::Check { .. }
+    );
+    let (db, _replay_guard) = open_drained_history_db(db_path, needs_write_access)?;
 
     match action {
         HistoryAction::Stats { days, trends, json } => {
@@ -8688,6 +8768,7 @@ fn handle_history_command(
         HistoryAction::Backup { output, compress } => {
             history_backup(&db, &output, compress)?;
         }
+        HistoryAction::SpoolStatus { .. } | HistoryAction::ReplaySpool { .. } => unreachable!(),
     }
 
     Ok(())
@@ -9078,8 +9159,15 @@ fn history_check(
             "✗ out of sync".red()
         };
         println!(
-            "FTS index: {} ({} commands, {} FTS entries)",
-            fts_status, result.commands_count, result.fts_count
+            "FTS index: {} ({} commands, {} FTS entries, integrity {})",
+            fts_status,
+            result.commands_count,
+            result.fts_count,
+            if result.fts_integrity_ok {
+                "ok"
+            } else {
+                "failed"
+            }
         );
 
         // Storage info
@@ -9103,7 +9191,12 @@ fn history_check(
         println!("  Page size: {} bytes", result.page_size);
     }
 
-    if strict && !result.integrity_ok {
+    let strict_ok = result.integrity_ok
+        && result.foreign_key_violations == 0
+        && result.fts_in_sync
+        && result.fts_integrity_ok
+        && result.schema_version == crate::history::CURRENT_SCHEMA_VERSION;
+    if strict && !strict_ok {
         std::process::exit(1);
     }
 

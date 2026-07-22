@@ -4316,7 +4316,7 @@ mod stats_rules_tests {
         // Don't seed any data
 
         // Create the database, then close the setup handle before the dcg
-        // subprocess opens the same FrankenSQLite file.
+        // subprocess opens the same SQLite file.
         let db = HistoryDb::open(Some(env.db_path.clone())).expect("create db");
         drop(db);
 

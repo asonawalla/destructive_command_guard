@@ -32,7 +32,7 @@ use destructive_command_guard::evaluator::{
 #[allow(unused_imports)]
 use destructive_command_guard::exit_codes::{EXIT_DENIED, EXIT_PARSE_ERROR, EXIT_SUCCESS};
 use destructive_command_guard::history::{
-    CommandEntry, ENV_HISTORY_DB_PATH, HistoryWriter, Outcome as HistoryOutcome,
+    CommandEntry, HistoryWriter, Outcome as HistoryOutcome, resolve_database_path,
 };
 use destructive_command_guard::hook;
 use destructive_command_guard::load_default_allowlists;
@@ -51,7 +51,6 @@ use destructive_command_guard::hook::HookInput;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 // Build metadata from vergen (set by build.rs)
@@ -100,13 +99,6 @@ fn enable_windows_ansi() {
     }
 }
 
-fn history_db_path(config: &destructive_command_guard::config::HistoryConfig) -> Option<PathBuf> {
-    if let Ok(path) = std::env::var(ENV_HISTORY_DB_PATH) {
-        return Some(PathBuf::from(path));
-    }
-    config.expanded_database_path()
-}
-
 fn build_history_entry(
     agent_type: &str,
     command: &str,
@@ -129,6 +121,15 @@ fn build_history_entry(
         eval_duration_us,
         allowlist_layer: allowlist_layer.map(str::to_string),
         ..Default::default()
+    }
+}
+
+fn log_history_entry(writer: &HistoryWriter, entry: CommandEntry) {
+    if let Err(error) = writer.log(entry) {
+        tracing::error!(
+            error = %error,
+            "History event could not be durably published"
+        );
     }
 }
 
@@ -174,9 +175,8 @@ fn format_indeterminate_reason(stage: &str, budget: Duration) -> String {
 ///
 /// Deadline exhaustion is not an allow: Claude/Copilot can ask the operator,
 /// while protocols without an `ask` decision receive their documented block
-/// response. The protocol response is flushed before best-effort history is
-/// queued, and the history worker is detached before return: once the
-/// evaluation budget is exhausted, no audit sink may delay hook-process exit.
+/// response. History is published to the durable spool before this function
+/// returns; SQLite replay remains opportunistic and can happen later.
 /// History uses `Warn` as the closest existing non-Allow audit outcome and an
 /// internal synthetic rule identity so deadline events remain independently
 /// queryable without a schema migration.
@@ -206,8 +206,7 @@ fn handle_indeterminate_evaluation(
             Some(INDETERMINATE_HISTORY_PATTERN),
             None,
         );
-        writer.log(entry);
-        writer.detach_worker_on_drop();
+        log_history_entry(writer, entry);
     }
 }
 
@@ -267,7 +266,7 @@ fn handle_unparseable_hook_input(
         } else {
             HistoryOutcome::Allow
         };
-        let writer = HistoryWriter::new(history_db_path(&config.history), &config.history);
+        let writer = HistoryWriter::new(resolve_database_path(&config.history), &config.history);
         let entry = build_history_entry(
             detected_agent.config_key(),
             "<unparseable hook input>",
@@ -278,10 +277,7 @@ fn handle_unparseable_hook_input(
             None,
             Some("parse-error"),
         );
-        writer.log(entry);
-        // Flush synchronously because this parse-error path returns
-        // immediately after publishing its fail-open/fail-closed decision.
-        writer.flush_sync();
+        log_history_entry(&writer, entry);
     }
 
     if !block {
@@ -731,7 +727,7 @@ fn main() {
 
     let mut history_writer = if config.history.enabled {
         Some(HistoryWriter::new(
-            history_db_path(&config.history),
+            resolve_database_path(&config.history),
             &config.history,
         ))
     } else {
@@ -813,7 +809,7 @@ fn main() {
                 pattern_name,
                 allowlist_layer,
             );
-            writer.log(entry);
+            log_history_entry(writer, entry);
         }
         return;
     }
@@ -831,7 +827,7 @@ fn main() {
                 None,
                 None,
             );
-            writer.log(entry);
+            log_history_entry(writer, entry);
         }
         return;
     };
@@ -921,7 +917,7 @@ fn main() {
                         pattern,
                         Some("rebase-recovery"),
                     );
-                    writer.log(entry);
+                    log_history_entry(writer, entry);
                 }
                 return;
             }
@@ -944,7 +940,7 @@ fn main() {
             pattern,
             None,
         );
-        writer.log(entry);
+        log_history_entry(writer, entry);
     }
 
     match mode {
@@ -1002,9 +998,9 @@ fn main() {
                 let _ = hook::log_blocked_command(log_file, &command, &info.reason, pack);
             }
 
-            // All deny protocols, including current Codex, return normally so
-            // buffered history is flushed by `HistoryWriter::Drop`. Codex gets
-            // a minimal stdout JSON denial from `output_denial_for_protocol`.
+            // All deny protocols, including current Codex, return normally.
+            // The event was durably spooled before this point; Codex gets a
+            // minimal stdout JSON denial from `output_denial_for_protocol`.
         }
         DecisionMode::Warn => {
             hook::output_warning_for_protocol(

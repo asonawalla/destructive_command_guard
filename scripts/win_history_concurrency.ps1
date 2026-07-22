@@ -1,5 +1,5 @@
 #!/usr/bin/env pwsh
-# Concurrency / stale-lock stress test for the dcg fsqlite history DB (.7.1).
+# Concurrency / crash-recovery stress test for the dcg SQLite history spool.
 # Runs on windows-latest CI (a real Windows runtime) and locally on any OS.
 #
 # Validates:
@@ -56,9 +56,19 @@ function Invoke-One {
         -RedirectStandardOutput $o -RedirectStandardError $e -PassThru -NoNewWindow
 }
 function Get-RecordCount {
+    $replay = (& $bin history replay-spool --json 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) { Note "replay-spool failed: $replay"; return -1 }
     $stats = (& $bin history stats 2>&1 | Out-String)
     if ($stats -match 'Total commands:\s*(\d+)') { return [int]$Matches[1] }
     return -1
+}
+function Test-SpoolDrained {
+    $raw = (& $bin history spool-status --json 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) { return $false }
+    try {
+        $status = $raw | ConvertFrom-Json
+        return ($status.pending -eq 0 -and $status.quarantine -eq 0)
+    } catch { return $false }
 }
 function Test-Integrity {
     $chk = (& $bin history check 2>&1 | Out-String)
@@ -79,13 +89,9 @@ try {
     else { Fail "sequential writes incomplete: expected $seq, got $nseq" }
     if (Test-Integrity) { Pass "integrity PASSED after sequential writes" } else { Fail "integrity failed after sequential writes" }
 
-    # Phase 2: under HEAVY concurrent-process contention the security-critical
-    # invariants must hold — no corruption, no broken hooks. History itself is
-    # best-effort async telemetry (it must NEVER block/break the hook), so under
-    # extreme contention a few records may not land; that is by design, not a
-    # corruption (it reproduces on Linux too). We assert: every hook exits 0,
-    # integrity stays PASSED, and the count grows monotonically with no phantom
-    # records — and we report the landed fraction.
+    # Phase 2: concurrent hook processes publish immutable events. A full replay
+    # must materialize every event exactly once, with no pending or quarantined
+    # files and no database/FTS corruption.
     Write-Host ""
     Write-Host "=== Phase 2: $Count concurrent writers — no corruption, no broken hooks ==="
     $procs = @()
@@ -99,23 +105,84 @@ try {
     else { Fail "integrity did NOT pass after concurrent writes" }
 
     $nconc = Get-RecordCount
-    $landed = $nconc - $nseq
-    if ($nconc -gt $nseq -and $nconc -le ($nseq + $Count)) {
-        Pass "concurrent writes persisted + readable: $landed/$Count landed (monotonic, no phantom records)"
-        if ($landed -lt $Count) {
-            Note "NOTE: $($Count - $landed) record(s) dropped under extreme contention — BY DESIGN (best-effort telemetry never blocks the hook); not corruption, reproduces on Linux."
-        }
-    } else { Fail "concurrent count out of range: $nconc (expected $($nseq + 1)..$($nseq + $Count))" }
+    if ($nconc -eq ($nseq + $Count)) {
+        Pass "all $Count concurrent events materialized exactly once"
+    } else { Fail "loss or duplication after replay: expected $($nseq + $Count), got $nconc" }
+    if (Test-SpoolDrained) { Pass "spool drained with zero quarantined events" }
+    else { Fail "spool still has pending or quarantined events" }
 
-    # Phase 3: a writer killed mid-write must NOT wedge subsequent runs on a stale
-    # lock — the next invocation recovers, integrity holds, count grows.
+    # Phase 3: on Windows, deterministically hold the same byte-range lock used
+    # by fs2, publish a real event behind it, model the exact claimed-file crash
+    # state, then kill the lock owner. The next hook must reclaim the OS lock,
+    # recover .processing, and discard an incomplete unpublished .tmp.
     Write-Host ""
-    Write-Host "=== Phase 3: killed-writer stale-lock recovery ==="
-    $victim = Invoke-One -Idx 9000
-    $killedLive = -not $victim.HasExited  # was it still running when we forced it?
-    try { Stop-Process -Id $victim.Id -Force -ErrorAction SilentlyContinue } catch { }
-    [void]$victim.WaitForExit(10000)
-    Pass "force-killed a concurrent writer with Stop-Process -Force (taskkill /F)$(if ($killedLive) { ' while still running' } else { ' (it had already exited)' })"
+    Write-Host "=== Phase 3: deterministic killed-lock-owner recovery ==="
+    $expectedMin = $nconc + 2
+    $expectedMax = $expectedMin
+    if ($env:OS -eq "Windows_NT" -or $IsWindows) {
+        $spoolRoot = "$db.spool"
+        $pendingDir = Join-Path $spoolRoot "pending"
+        $lockPath = Join-Path $spoolRoot "replay.lock"
+        $sentinel = Join-Path $work "lock-held"
+        $holderScript = Join-Path $work "hold-replay-lock.ps1"
+        @'
+param([string]$LockPath, [string]$Sentinel)
+$ErrorActionPreference = "Stop"
+$stream = [System.IO.File]::Open($LockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
+try {
+    $stream.Lock(0, 1)
+    [System.IO.File]::WriteAllText($Sentinel, "locked")
+    Start-Sleep -Seconds 120
+} finally {
+    try { $stream.Unlock(0, 1) } catch { }
+    $stream.Dispose()
+}
+'@ | Set-Content -Path $holderScript -Encoding utf8
+
+        $pwsh = (Get-Command pwsh).Source
+        $holderArgs = @(
+            "-NoProfile",
+            "-File", "`"$holderScript`"",
+            "-LockPath", "`"$lockPath`"",
+            "-Sentinel", "`"$sentinel`""
+        )
+        $lockOwner = Start-Process -FilePath $pwsh -ArgumentList $holderArgs -PassThru -NoNewWindow
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        while (-not (Test-Path $sentinel) -and -not $lockOwner.HasExited -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 25
+        }
+        if (Test-Path $sentinel) { Pass "helper acquired the real replay.lock byte range" }
+        else { Fail "helper failed to acquire replay.lock" }
+
+        $held = Invoke-One -Idx 9000
+        [void]$held.WaitForExit(30000)
+        if ($held.ExitCode -eq 0) { Pass "hook published successfully while replay.lock was held" }
+        else { Fail "hook failed while replay.lock was held (exit=$($held.ExitCode))" }
+
+        $ready = @(Get-ChildItem -LiteralPath $pendingDir -Filter "*.ready")
+        if ($ready.Count -eq 1) {
+            $processing = Join-Path $pendingDir ($ready[0].BaseName + "-simulated-crash.processing")
+            Move-Item -LiteralPath $ready[0].FullName -Destination $processing
+            Pass "placed the durable event in the post-claim .processing crash state"
+        } else { Fail "expected one blocked .ready event, found $($ready.Count)" }
+        $partialTmp = Join-Path $pendingDir "00000000000000000000000000000000-crashed.tmp"
+        [System.IO.File]::WriteAllBytes($partialTmp, [byte[]](1, 2, 3, 4))
+
+        try {
+            Stop-Process -Id $lockOwner.Id -Force -ErrorAction Stop
+            [void]$lockOwner.WaitForExit(10000)
+            Pass "force-killed the process while it owned replay.lock"
+        } catch { Fail "could not force-kill the replay.lock owner: $_" }
+    } else {
+        Note "non-Windows fallback: force-killing one live hook (byte-range lock handshake is Windows-specific)"
+        $victim = Invoke-One -Idx 9000
+        if (-not $victim.HasExited) {
+            try { Stop-Process -Id $victim.Id -Force -ErrorAction Stop } catch { }
+        }
+        [void]$victim.WaitForExit(10000)
+        $expectedMin = $nconc + 1
+        $expectedMax = $nconc + 2
+    }
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $after = Invoke-One -Idx 9001
@@ -124,12 +191,17 @@ try {
     if ($after.HasExited -and $after.ExitCode -eq 0) { Pass "post-kill invocation completed (exit 0) in $([int]$sw.Elapsed.TotalMilliseconds)ms — not wedged on a stale lock" }
     else { Fail "post-kill invocation did NOT complete cleanly (wedged?) — exit=$($after.ExitCode)" }
 
+    # Check raw spool state before any history command can acquire replay.lock
+    # and drain it. This proves the post-kill hook itself performed recovery.
+    if (Test-SpoolDrained) { Pass "post-kill hook drained the spool; incomplete unpublished temp was cleaned without quarantine" }
+    else { Fail "post-kill hook left pending or quarantined spool events" }
+
     if (Test-Integrity) { Pass "integrity still PASSED after the killed writer (dead-writer reclamation OK)" }
     else { Fail "integrity check failed after the killed writer" }
 
     $n2 = Get-RecordCount
-    if ($n2 -ge $nconc) { Pass "history still readable + grew after recovery (count=$n2)" }
-    else { Fail "record count regressed after recovery (count=$n2 < $nconc)" }
+    if ($n2 -ge $expectedMin -and $n2 -le $expectedMax) { Pass "history recovered every published event exactly once (count=$n2)" }
+    else { Fail "unexpected recovery count: $n2 (expected $expectedMin..$expectedMax)" }
 }
 finally {
     $env:DCG_HISTORY_DB = $savedDb

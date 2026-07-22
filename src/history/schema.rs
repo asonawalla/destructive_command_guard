@@ -8,10 +8,9 @@
 //! - Full-text search on command content
 //! - Graceful schema migrations
 
+use super::sqlite::{Connection, SqliteValue};
+use super::{HistoryReplayGuard, HistorySpool};
 use chrono::{DateTime, Duration, Utc};
-use fsqlite::Connection;
-use fsqlite_error::FrankenError;
-use fsqlite_types::value::SqliteValue;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -26,7 +25,7 @@ use std::path::{Path, PathBuf};
 /// Extract a `String` from a `SqliteValue`.
 fn sv_to_string(v: &SqliteValue) -> String {
     match v {
-        SqliteValue::Text(s) => s.to_string(),
+        SqliteValue::Text(s) => s.clone(),
         SqliteValue::Integer(i) => i.to_string(),
         SqliteValue::Float(f) => f.to_string(),
         SqliteValue::Null => String::new(),
@@ -78,7 +77,7 @@ fn sv_to_i32(v: &SqliteValue) -> i32 {
 /// Extract an `Option<String>` from a `SqliteValue`.
 fn sv_to_opt_string(v: &SqliteValue) -> Option<String> {
     match v {
-        SqliteValue::Text(s) => Some(s.to_string()),
+        SqliteValue::Text(s) => Some(s.clone()),
         SqliteValue::Null => None,
         SqliteValue::Integer(i) => Some(i.to_string()),
         _ => None,
@@ -113,99 +112,8 @@ fn opt_i64_to_sv(v: Option<&i64>) -> SqliteValue {
     }
 }
 
-/// Inline bind parameters into SQL for use with `conn.query()`.
-///
-/// Workaround: fsqlite's `query_with_params()` only returns the first matching
-/// row instead of all rows. This helper substitutes `?1`, `?2`, ... placeholders
-/// with the actual values so we can use the non-parameterized `query()` method.
-///
-/// **Correctness note (`git_safety_guard-tovy`):** the previous reverse-`replace`
-/// implementation was vulnerable to substituted-value-collides-with-earlier-
-/// placeholder corruption. If `params[4]` was the literal text `?1`, replacing
-/// `?5` first would inject `'?1'` into the SQL — and the subsequent pass over
-/// `?1` would then re-substitute that injected text. This implementation walks
-/// the SQL template left-to-right, recognizing `?N` only inside the template
-/// itself (not inside single-quoted string literals), and writes substituted
-/// values into the output without ever rescanning them. Single-pass, no
-/// recursion possible.
-fn inline_params(sql: &str, params: &[SqliteValue]) -> String {
-    // Walk by `char` rather than `u8` so a multi-byte UTF-8 character in
-    // the SQL template (e.g. an em-dash inside a string literal, a
-    // non-ASCII column comment) doesn't get split mid-codepoint and
-    // emitted as garbage Latin-1. None of today's callers use non-ASCII
-    // templates, but keeping this byte-safe avoids a foot-gun for future
-    // additions. SQL templates are small (<1 KB) so the `Vec<char>`
-    // allocation is negligible.
-    let chars: Vec<char> = sql.chars().collect();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    let mut in_string = false;
-
-    while i < chars.len() {
-        let c = chars[i];
-        if in_string {
-            // Inside a single-quoted string literal. SQLite escapes a quote
-            // by doubling it (`''`), so a `'` followed by `'` stays inside
-            // the string and consumes both characters.
-            out.push(c);
-            if c == '\'' {
-                if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                    out.push('\'');
-                    i += 2;
-                    continue;
-                }
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if c == '\'' {
-            in_string = true;
-            out.push('\'');
-            i += 1;
-            continue;
-        }
-
-        if c == '?' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
-            // Parse the full digit run that follows `?`.
-            let mut j = i + 1;
-            while j < chars.len() && chars[j].is_ascii_digit() {
-                j += 1;
-            }
-            let idx_str: String = chars[i + 1..j].iter().collect();
-            if let Ok(idx) = idx_str.parse::<usize>() {
-                if idx >= 1 && idx <= params.len() {
-                    let value = match &params[idx - 1] {
-                        SqliteValue::Text(s) => format!("'{}'", s.replace('\'', "''")),
-                        SqliteValue::Integer(n) => n.to_string(),
-                        SqliteValue::Float(f) => f.to_string(),
-                        SqliteValue::Null => "NULL".to_string(),
-                        SqliteValue::Blob(_) => "X''".to_string(),
-                    };
-                    out.push_str(&value);
-                    i = j;
-                    continue;
-                }
-            }
-            // Unknown placeholder index — preserve the original text so the
-            // SQL parser surfaces the error at execution time rather than
-            // silently producing wrong results.
-            out.push('?');
-            out.push_str(&idx_str);
-            i = j;
-            continue;
-        }
-
-        out.push(c);
-        i += 1;
-    }
-
-    out
-}
-
 /// Current schema version for migrations.
-pub const CURRENT_SCHEMA_VERSION: u32 = 6;
+pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 /// Default database filename.
 pub const DEFAULT_DB_FILENAME: &str = "history.db";
@@ -213,8 +121,8 @@ pub const DEFAULT_DB_FILENAME: &str = "history.db";
 /// History-specific error type.
 #[derive(Debug)]
 pub enum HistoryError {
-    /// FrankenSQLite error.
-    Sqlite(FrankenError),
+    /// SQLite error.
+    Sqlite(rusqlite::Error),
     /// I/O error.
     Io(std::io::Error),
     /// Schema version mismatch (expected, found).
@@ -225,6 +133,10 @@ pub enum HistoryError {
     IntegrityCheckFailed(String),
     /// Backup operation failed.
     BackupFailed(String),
+    /// A previously materialized event ID was reused with different contents.
+    EventDigestMismatch(String),
+    /// A legacy positive-rootpage fsqlite FTS table could not be retired.
+    LegacyFtsMigrationFailed(String),
 }
 
 impl std::fmt::Display for HistoryError {
@@ -238,6 +150,15 @@ impl std::fmt::Display for HistoryError {
             Self::Disabled => write!(f, "History is disabled"),
             Self::IntegrityCheckFailed(msg) => write!(f, "Integrity check failed: {msg}"),
             Self::BackupFailed(msg) => write!(f, "Backup failed: {msg}"),
+            Self::EventDigestMismatch(event_id) => {
+                write!(
+                    f,
+                    "history event {event_id} was reused with a different digest"
+                )
+            }
+            Self::LegacyFtsMigrationFailed(message) => {
+                write!(f, "legacy fsqlite FTS migration failed: {message}")
+            }
         }
     }
 }
@@ -252,8 +173,8 @@ impl std::error::Error for HistoryError {
     }
 }
 
-impl From<FrankenError> for HistoryError {
-    fn from(e: FrankenError) -> Self {
+impl From<rusqlite::Error> for HistoryError {
+    fn from(e: rusqlite::Error) -> Self {
         Self::Sqlite(e)
     }
 }
@@ -476,6 +397,8 @@ pub struct CheckResult {
     pub fts_count: u64,
     /// Whether FTS index is in sync with main table.
     pub fts_in_sync: bool,
+    /// Whether SQLite's native FTS5 integrity check passed.
+    pub fts_integrity_ok: bool,
     /// Current journal mode.
     pub journal_mode: String,
     /// Database file size in bytes.
@@ -597,7 +520,7 @@ impl<'a> HistoryAnalyzer<'a> {
         let since_ts = format_timestamp(since);
         let min_count_i64 = i64::from(min_count);
 
-        let rows = self.conn.query(&inline_params(
+        let rows = self.conn.query_with_params(
             "SELECT command, COUNT(*) as block_count, MAX(timestamp) as last_seen
              FROM commands
              WHERE outcome = 'deny' AND timestamp >= ?1
@@ -605,7 +528,7 @@ impl<'a> HistoryAnalyzer<'a> {
              HAVING COUNT(*) >= ?2
              ORDER BY block_count DESC, command ASC",
             &[text_sv(since_ts), SqliteValue::Integer(min_count_i64)],
-        ))?;
+        )?;
 
         let mut blocks = Vec::new();
         for row in &rows {
@@ -633,7 +556,7 @@ impl<'a> HistoryAnalyzer<'a> {
     pub fn get_path_clusters(&self, min_count: u32) -> Result<Vec<PathCluster>, HistoryError> {
         let min_count_i64 = i64::from(min_count);
 
-        let rows = self.conn.query(&inline_params(
+        let rows = self.conn.query_with_params(
             "SELECT command, working_dir, COUNT(*) as block_count
              FROM commands
              WHERE outcome = 'deny'
@@ -641,7 +564,7 @@ impl<'a> HistoryAnalyzer<'a> {
              HAVING COUNT(*) >= ?1
              ORDER BY block_count DESC, command ASC, working_dir ASC",
             &[SqliteValue::Integer(min_count_i64)],
-        ))?;
+        )?;
 
         let mut clusters = Vec::new();
         for row in &rows {
@@ -684,7 +607,7 @@ impl<'a> HistoryAnalyzer<'a> {
     ) -> Result<Vec<SuggestionCandidate>, HistoryError> {
         let min_count_i64 = i64::from(min_count.max(1));
 
-        let rows = self.conn.query(&inline_params(
+        let rows = self.conn.query_with_params(
             "SELECT command,
                     COUNT(*) as bypass_count,
                     MAX(timestamp) as last_seen,
@@ -697,7 +620,7 @@ impl<'a> HistoryAnalyzer<'a> {
              HAVING COUNT(*) >= ?1
              ORDER BY bypass_count DESC, last_seen DESC, command ASC",
             &[SqliteValue::Integer(min_count_i64)],
-        ))?;
+        )?;
 
         let mut candidates = Vec::new();
         for row in &rows {
@@ -846,10 +769,184 @@ fn command_hash_for(command: &str) -> String {
     hex
 }
 
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn create_private_empty_file(path: &Path) -> Result<std::fs::File, HistoryError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options.open(path)?)
+}
+
+fn sync_file(path: &Path) -> Result<(), HistoryError> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?
+        .sync_all()?;
+    Ok(())
+}
+
+fn prepare_history_database_file(path: &Path) -> Result<(), HistoryError> {
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(HistoryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "history database path must not be a symlink: {}",
+                path.display()
+            ),
+        )));
+    }
+    let file = match create_private_empty_file(path) {
+        Ok(file) => file,
+        Err(HistoryError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            options.open(path)?
+        }
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(HistoryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "history database path is not a regular file: {}",
+                path.display()
+            ),
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn quick_check(connection: &Connection) -> Result<(), HistoryError> {
+    let results = collect_integrity_results(connection, "PRAGMA quick_check")?;
+    if integrity_results_ok(&results) {
+        Ok(())
+    } else {
+        let message = if results.is_empty() {
+            "quick_check returned no rows".to_string()
+        } else {
+            results.join("; ")
+        };
+        Err(HistoryError::IntegrityCheckFailed(message))
+    }
+}
+
+fn collect_integrity_results(
+    connection: &Connection,
+    pragma: &str,
+) -> Result<Vec<String>, HistoryError> {
+    Ok(connection
+        .query(pragma)?
+        .iter()
+        .filter_map(|row| row.values().first())
+        .map(sv_to_string)
+        .collect())
+}
+
+fn integrity_results_ok(results: &[String]) -> bool {
+    results.len() == 1 && results[0] == "ok"
+}
+
+fn has_legacy_positive_rootpage_fts(connection: &Connection) -> Result<bool, HistoryError> {
+    let rows = connection.query(
+        "SELECT rootpage, sql FROM sqlite_schema
+         WHERE type = 'table' AND name = 'commands_fts' AND rootpage > 0",
+    )?;
+    Ok(rows.iter().any(|row| {
+        let sql = sv_to_string(&row.values()[1]).to_ascii_lowercase();
+        sql.contains("create virtual table") && sql.contains("using fts5")
+    }))
+}
+
+fn retire_legacy_positive_rootpage_fts(path: &Path) -> Result<(), HistoryError> {
+    let connection = Connection::open(path)?;
+    connection.execute("PRAGMA busy_timeout=5000; PRAGMA writable_schema=ON;")?;
+    let schema_cookie = connection
+        .query_row("PRAGMA schema_version")
+        .map(|row| sv_to_i64(&row.values()[0]))?;
+    connection.execute("BEGIN IMMEDIATE;")?;
+    let result = (|| -> Result<(), HistoryError> {
+        let changed = connection.inner().execute(
+            "UPDATE sqlite_schema
+             SET sql = 'CREATE TABLE commands_fts(command TEXT)'
+             WHERE type = 'table'
+               AND name = 'commands_fts'
+               AND rootpage > 0
+               AND lower(sql) LIKE '%create virtual table%'
+               AND lower(sql) LIKE '%using fts5%'",
+            [],
+        )?;
+        if changed != 1 {
+            return Err(HistoryError::LegacyFtsMigrationFailed(format!(
+                "expected one commands_fts catalog row, changed {changed}"
+            )));
+        }
+        let next_cookie = schema_cookie.saturating_add(1);
+        connection.execute(&format!("PRAGMA schema_version={next_cookie};"))?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => connection.execute("COMMIT; PRAGMA writable_schema=OFF;")?,
+        Err(error) => {
+            let _ = connection.execute("ROLLBACK; PRAGMA writable_schema=OFF;");
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn drop_pre_v7_history_fts(path: &Path) -> Result<(), HistoryError> {
+    let connection = Connection::open(path)?;
+    connection.execute("PRAGMA busy_timeout=5000;")?;
+    connection.execute("BEGIN IMMEDIATE;")?;
+    let result = connection.execute(
+        "DROP TRIGGER IF EXISTS commands_fts_insert;
+         DROP TRIGGER IF EXISTS commands_fts_delete;
+         DROP TRIGGER IF EXISTS commands_fts_update;
+         DROP TABLE IF EXISTS commands_fts;",
+    );
+    match result {
+        Ok(()) => connection.execute("COMMIT;")?,
+        Err(error) => {
+            let _ = connection.execute("ROLLBACK;");
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+fn history_is_disabled() -> bool {
+    env::var(super::ENV_HISTORY_DISABLED)
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
 /// History database handle.
 pub struct HistoryDb {
     conn: Connection,
     path: Option<PathBuf>,
+    _replay_guard: Option<HistoryReplayGuard>,
 }
 
 impl HistoryDb {
@@ -857,34 +954,125 @@ impl HistoryDb {
     ///
     /// The default path is `~/.config/dcg/history.db` unless overridden
     /// by the `DCG_HISTORY_DB` environment variable.
+    /// The returned writable handle retains the spool replay lock until drop,
+    /// so public callers cannot race the single SQLite writer.
     ///
     /// # Errors
     ///
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open(path: Option<PathBuf>) -> Result<Self, HistoryError> {
-        // Check if history is disabled
-        if env::var(super::ENV_HISTORY_DISABLED)
-            .map(|v| v == "1" || v.to_lowercase() == "true")
-            .unwrap_or(false)
-        {
+        if history_is_disabled() {
             return Err(HistoryError::Disabled);
         }
-
         let db_path = path.unwrap_or_else(Self::default_path);
+        let replay_guard = HistorySpool::for_db(db_path.clone()).acquire_replay_guard()?;
+        Self::open_with_replay_guard(db_path, Some(replay_guard))
+    }
 
+    /// Open a writable database while the caller already owns replay.lock.
+    pub(crate) fn open_replay_locked(path: PathBuf) -> Result<Self, HistoryError> {
+        if history_is_disabled() {
+            return Err(HistoryError::Disabled);
+        }
+        Self::open_with_replay_guard(path, None)
+    }
+
+    fn open_with_replay_guard(
+        db_path: PathBuf,
+        replay_guard: Option<HistoryReplayGuard>,
+    ) -> Result<Self, HistoryError> {
         // Ensure parent directory exists
         if let Some(parent) = db_path.parent() {
+            let parent_existed = parent.exists();
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            if !parent_existed {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        prepare_history_database_file(&db_path)?;
+
+        // A recently closed WAL database can require recovery before even a
+        // read-only handle can inspect it (`SQLITE_CANTOPEN_DIRTYWAL`). This
+        // is the write-capable open path, so permit stock SQLite to perform
+        // that recovery before validation and migration.
+        let inspection_conn = Connection::open(&db_path)?;
+        let has_schema_version = inspection_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'schema_version'",
+            )
+            .map(|row| sv_to_i64(&row.values()[0]) != 0)?;
+        let version = if has_schema_version {
+            let version_row = inspection_conn
+                .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version")?;
+            Some(u32::try_from(sv_to_i64(&version_row.values()[0])).unwrap_or(0))
+        } else {
+            None
+        };
+        if let Some(found) = version {
+            if found > CURRENT_SCHEMA_VERSION {
+                return Err(HistoryError::SchemaMismatch {
+                    expected: CURRENT_SCHEMA_VERSION,
+                    found,
+                });
+            }
+        }
+        let legacy_positive_rootpage = has_legacy_positive_rootpage_fts(&inspection_conn)?;
+        if version.is_some_and(|found| found < CURRENT_SCHEMA_VERSION) {
+            let found = version.unwrap_or(0);
+            let inspection = Self {
+                conn: inspection_conn,
+                path: Some(db_path.clone()),
+                _replay_guard: None,
+            };
+            // The online backup API copies the legacy page image without
+            // requiring stock SQLite to read fsqlite's incompatible FTS
+            // index. Preserve that exact image before retiring any FTS pages.
+            inspection.create_pre_migration_backup(found)?;
+            drop(inspection);
+            if legacy_positive_rootpage {
+                retire_legacy_positive_rootpage_fts(&db_path)?;
+            }
+            // fsqlite 0.1.17 can write a rootpage-zero FTS5 catalog that stock
+            // SQLite recognizes but reports as malformed. Remove only the
+            // derived pre-v7 FTS objects, then prove all canonical tables are
+            // healthy before the v7 migration rebuilds a stock FTS index.
+            drop_pre_v7_history_fts(&db_path)?;
+            let converted = Connection::open(&db_path)?;
+            quick_check(&converted)?;
+        } else {
+            quick_check(&inspection_conn)?;
         }
 
-        let path_str = db_path.to_string_lossy().to_string();
-        let conn = Connection::open(&path_str)?;
+        let conn = Connection::open(&db_path)?;
         let db = Self {
             conn,
             path: Some(db_path),
+            _replay_guard: replay_guard,
         };
         db.initialize_schema()?;
         Ok(db)
+    }
+
+    /// Open an existing history database without creating files, migrating,
+    /// checkpointing, or otherwise mutating storage.
+    pub fn open_read_only(path: Option<PathBuf>) -> Result<Self, HistoryError> {
+        if history_is_disabled() {
+            return Err(HistoryError::Disabled);
+        }
+        let db_path = path.unwrap_or_else(Self::default_path);
+        let conn = Connection::open_read_only(&db_path)?;
+        conn.execute("PRAGMA query_only=ON; PRAGMA foreign_keys=ON; BEGIN;")?;
+        // Establish one long-lived read snapshot so multi-query reports remain
+        // internally consistent even when hook replayers commit concurrently.
+        let _ = conn.query_row("SELECT COUNT(*) FROM sqlite_schema")?;
+        Ok(Self {
+            conn,
+            path: Some(db_path),
+            _replay_guard: None,
+        })
     }
 
     /// Open an in-memory database for testing.
@@ -894,7 +1082,11 @@ impl HistoryDb {
     /// Returns an error if the database cannot be initialized.
     pub fn open_in_memory() -> Result<Self, HistoryError> {
         let conn = Connection::open(":memory:")?;
-        let db = Self { conn, path: None };
+        let db = Self {
+            conn,
+            path: None,
+            _replay_guard: None,
+        };
         db.initialize_schema()?;
         Ok(db)
     }
@@ -902,7 +1094,8 @@ impl HistoryDb {
     /// Get the default database path.
     #[must_use]
     pub fn default_path() -> PathBuf {
-        if let Ok(path) = env::var(super::ENV_HISTORY_DB_PATH) {
+        if let Some(path) = env::var_os(super::ENV_HISTORY_DB_PATH).filter(|path| !path.is_empty())
+        {
             return PathBuf::from(path);
         }
 
@@ -1086,9 +1279,6 @@ impl HistoryDb {
                 "DELETE FROM commands WHERE timestamp < ?1",
                 &[text_sv(cutoff_ts)],
             )?;
-            // Rebuild FTS index after deletion since fsqlite FTS5 doesn't support
-            // individual row deletion via 'delete' control command triggers
-            self.rebuild_fts()?;
         }
 
         Ok(u64::try_from(count).unwrap_or(0))
@@ -1166,12 +1356,12 @@ impl HistoryDb {
         let total_commands = u64::try_from(sv_to_i64(&total_row.values()[0])).unwrap_or(0);
 
         let mut outcomes = OutcomeStats::default();
-        let outcome_rows = self.conn.query(&inline_params(
+        let outcome_rows = self.conn.query_with_params(
             "SELECT outcome, COUNT(*) FROM commands
              WHERE timestamp >= ?1 AND timestamp < ?2
              GROUP BY outcome",
             ts_params,
-        ))?;
+        )?;
         for row in &outcome_rows {
             let vals = row.values();
             let outcome = sv_to_string(&vals[0]);
@@ -1188,14 +1378,14 @@ impl HistoryDb {
         let block_rate = ratio(outcomes.denied, total_commands);
 
         let mut top_patterns = Vec::new();
-        let pattern_rows = self.conn.query(&inline_params(
+        let pattern_rows = self.conn.query_with_params(
             "SELECT pattern_name, pack_id, COUNT(*) FROM commands
              WHERE timestamp >= ?1 AND timestamp < ?2 AND pattern_name IS NOT NULL
              GROUP BY pattern_name, pack_id
              ORDER BY COUNT(*) DESC, pattern_name ASC
              LIMIT 10",
             ts_params,
-        ))?;
+        )?;
         for row in &pattern_rows {
             let vals = row.values();
             let name = sv_to_string(&vals[0]);
@@ -1209,14 +1399,14 @@ impl HistoryDb {
         }
 
         let mut top_projects = Vec::new();
-        let project_rows = self.conn.query(&inline_params(
+        let project_rows = self.conn.query_with_params(
             "SELECT working_dir, COUNT(*) FROM commands
              WHERE timestamp >= ?1 AND timestamp < ?2
              GROUP BY working_dir
              ORDER BY COUNT(*) DESC, working_dir ASC
              LIMIT 10",
             ts_params,
-        ))?;
+        )?;
         for row in &project_rows {
             let vals = row.values();
             let path = sv_to_string(&vals[0]);
@@ -1228,13 +1418,13 @@ impl HistoryDb {
         }
 
         let mut agents = Vec::new();
-        let agent_rows = self.conn.query(&inline_params(
+        let agent_rows = self.conn.query_with_params(
             "SELECT agent_type, COUNT(*) FROM commands
              WHERE timestamp >= ?1 AND timestamp < ?2
              GROUP BY agent_type
              ORDER BY COUNT(*) DESC, agent_type ASC",
             ts_params,
-        ))?;
+        )?;
         for row in &agent_rows {
             let vals = row.values();
             let name = sv_to_string(&vals[0]);
@@ -1246,12 +1436,12 @@ impl HistoryDb {
         }
 
         let mut durations = Vec::new();
-        let dur_rows = self.conn.query(&inline_params(
+        let dur_rows = self.conn.query_with_params(
             "SELECT eval_duration_us FROM commands
              WHERE timestamp >= ?1 AND timestamp < ?2 AND eval_duration_us > 0
              ORDER BY eval_duration_us ASC",
             ts_params,
-        ))?;
+        )?;
         for row in &dur_rows {
             let value = sv_to_i64(&row.values()[0]);
             if let Ok(value) = u64::try_from(value) {
@@ -1288,6 +1478,59 @@ impl HistoryDb {
     ///
     /// Returns an error if the insert fails.
     pub fn log_command(&self, entry: &CommandEntry) -> Result<i64, HistoryError> {
+        let event_id = rand::random::<[u8; 16]>();
+        let serialized = serde_json::to_vec(entry).map_err(|error| {
+            HistoryError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        })?;
+        let event_digest: [u8; 32] = Sha256::digest(serialized).into();
+        self.log_spooled_event(&event_id, &event_digest, entry)
+    }
+
+    /// Materialize a durably spooled event exactly once.
+    ///
+    /// Replaying the same ID and digest is a success. Reusing an ID with a
+    /// different digest is treated as corruption and never overwrites history.
+    pub(crate) fn log_spooled_event(
+        &self,
+        event_id: &[u8; 16],
+        event_digest: &[u8; 32],
+        entry: &CommandEntry,
+    ) -> Result<i64, HistoryError> {
+        self.conn.execute("BEGIN IMMEDIATE;")?;
+        let result = self.log_spooled_event_in_transaction(event_id, event_digest, entry);
+        match result {
+            Ok(id) => {
+                self.conn.execute("COMMIT;")?;
+                Ok(id)
+            }
+            Err(error) => {
+                let _ = self.conn.execute("ROLLBACK;");
+                Err(error)
+            }
+        }
+    }
+
+    fn log_spooled_event_in_transaction(
+        &self,
+        event_id: &[u8; 16],
+        event_digest: &[u8; 32],
+        entry: &CommandEntry,
+    ) -> Result<i64, HistoryError> {
+        match self.conn.query_row_with_params(
+            "SELECT id, event_digest FROM commands WHERE event_id = ?1",
+            &[SqliteValue::Blob(event_id.to_vec())],
+        ) {
+            Ok(row) => {
+                let values = row.values();
+                if values.get(1) == Some(&SqliteValue::Blob(event_digest.to_vec())) {
+                    return Ok(sv_to_i64(&values[0]));
+                }
+                return Err(HistoryError::EventDigestMismatch(hex_bytes(event_id)));
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(error) => return Err(error.into()),
+        }
+
         let command_hash = entry.command_hash();
         let timestamp = entry.timestamp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
@@ -1301,9 +1544,10 @@ impl HistoryDb {
                 timestamp, agent_type, working_dir, command, command_hash,
                 outcome, pack_id, pattern_name, rule_id, eval_duration_us,
                 session_id, exit_code, parent_command_id, hostname,
-                allowlist_layer, bypass_code
+                allowlist_layer, bypass_code, event_id, event_digest
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18
             )",
             &[
                 text_sv(timestamp),
@@ -1322,12 +1566,12 @@ impl HistoryDb {
                 opt_string_to_sv(entry.hostname.as_ref()),
                 opt_string_to_sv(entry.allowlist_layer.as_ref()),
                 opt_string_to_sv(entry.bypass_code.as_ref()),
+                SqliteValue::Blob(event_id.to_vec()),
+                SqliteValue::Blob(event_digest.to_vec()),
             ],
         )?;
 
-        // FrankenSQLite: last_insert_rowid() is a stub, use max(id) instead
-        let row = self.conn.query_row("SELECT max(id) FROM commands")?;
-        Ok(sv_to_i64(&row.values()[0]))
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// Run VACUUM to reclaim space after deletions.
@@ -1342,11 +1586,15 @@ impl HistoryDb {
 
     /// Initialize the database schema.
     fn initialize_schema(&self) -> Result<(), HistoryError> {
-        // Enable WAL mode for better concurrent performance
+        // WAL allows readers while the single spool replayer owns writes.
         self.conn.execute("PRAGMA journal_mode=WAL;")?;
 
-        // Set busy timeout for better concurrent access (5 seconds default)
-        self.conn.execute("PRAGMA busy_timeout=5000;")?;
+        self.conn.execute("PRAGMA synchronous=FULL;")?;
+        self.conn.execute("PRAGMA foreign_keys=ON;")?;
+
+        // Hook replay is opportunistic. A short timeout leaves the durable
+        // spool in place instead of consuming the hook's safety budget.
+        self.conn.execute("PRAGMA busy_timeout=250;")?;
 
         // Configure WAL checkpoint behavior
         self.conn.execute("PRAGMA wal_autocheckpoint=1000;")?;
@@ -1383,6 +1631,29 @@ impl HistoryDb {
         Ok(())
     }
 
+    fn create_pre_migration_backup(&self, version: u32) -> Result<(), HistoryError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let nonce = hex_bytes(&rand::random::<[u8; 8]>());
+        let timestamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+        let backup_path = path.with_file_name(format!(
+            "{}.pre-v{version}-{timestamp}-{nonce}.bak",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(DEFAULT_DB_FILENAME)
+        ));
+        let temp_path = backup_path.with_extension("bak.tmp");
+
+        drop(create_private_empty_file(&temp_path)?);
+        self.conn
+            .inner()
+            .backup(rusqlite::MAIN_DB, &temp_path, None)?;
+        sync_file(&temp_path)?;
+        atomicwrites::move_atomic(&temp_path, &backup_path)?;
+        Ok(())
+    }
+
     fn ensure_cross_session_indexes(&self) -> Result<(), HistoryError> {
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_commands_command_hash_outcome_timestamp
@@ -1392,6 +1663,27 @@ impl HistoryDb {
             "CREATE INDEX IF NOT EXISTS idx_commands_rule_outcome_timestamp
              ON commands(rule_id, outcome, timestamp)
              WHERE rule_id IS NOT NULL",
+        )?;
+        Ok(())
+    }
+
+    fn ensure_command_indexes(&self) -> Result<(), HistoryError> {
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_commands_timestamp ON commands(timestamp);
+             CREATE INDEX IF NOT EXISTS idx_commands_outcome ON commands(outcome);
+             CREATE INDEX IF NOT EXISTS idx_commands_working_dir ON commands(working_dir);
+             CREATE INDEX IF NOT EXISTS idx_commands_pack_id ON commands(pack_id);
+             CREATE INDEX IF NOT EXISTS idx_commands_rule_id ON commands(rule_id)
+                 WHERE rule_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_commands_agent_type ON commands(agent_type);
+             CREATE INDEX IF NOT EXISTS idx_commands_session_id ON commands(session_id);
+             CREATE INDEX IF NOT EXISTS idx_commands_command_hash ON commands(command_hash);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_commands_event_id ON commands(event_id)
+                 WHERE event_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_commands_outcome_timestamp
+                 ON commands(outcome, timestamp);
+             CREATE INDEX IF NOT EXISTS idx_commands_pack_outcome
+                 ON commands(pack_id, outcome);",
         )?;
         Ok(())
     }
@@ -1418,34 +1710,13 @@ impl HistoryDb {
                 parent_command_id INTEGER REFERENCES commands(id),
                 hostname TEXT,
                 allowlist_layer TEXT,
-                bypass_code TEXT
+                bypass_code TEXT,
+                event_id BLOB CHECK(event_id IS NULL OR length(event_id) = 16),
+                event_digest BLOB CHECK(event_digest IS NULL OR length(event_digest) = 32)
             )",
         )?;
 
-        // Create indexes for common query patterns (split from execute_batch)
-        self.conn
-            .execute("CREATE INDEX IF NOT EXISTS idx_commands_timestamp ON commands(timestamp)")?;
-        self.conn
-            .execute("CREATE INDEX IF NOT EXISTS idx_commands_outcome ON commands(outcome)")?;
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_commands_working_dir ON commands(working_dir)",
-        )?;
-        self.conn
-            .execute("CREATE INDEX IF NOT EXISTS idx_commands_pack_id ON commands(pack_id)")?;
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_commands_rule_id ON commands(rule_id) WHERE rule_id IS NOT NULL")?;
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_commands_agent_type ON commands(agent_type)",
-        )?;
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_commands_session_id ON commands(session_id)",
-        )?;
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_commands_command_hash ON commands(command_hash)",
-        )?;
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_commands_outcome_timestamp ON commands(outcome, timestamp)")?;
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_commands_pack_outcome ON commands(pack_id, outcome)",
-        )?;
+        self.ensure_command_indexes()?;
 
         // Create FTS5 virtual table for full-text search
         self.conn.execute(
@@ -1456,12 +1727,23 @@ impl HistoryDb {
             )",
         )?;
 
-        // Create trigger to keep FTS in sync on INSERT.
-        // Note: fsqlite's FTS5 does not support the 'delete' control command via
-        // INSERT INTO fts(fts, rowid, col) VALUES('delete', ...), so we omit
-        // DELETE/UPDATE triggers. Instead, prune_older_than_days rebuilds FTS after deletion.
+        // Canonical external-content triggers keep FTS correct for every
+        // insert, delete, and update in the same SQLite transaction.
         self.conn.execute(
             r"CREATE TRIGGER IF NOT EXISTS commands_fts_insert AFTER INSERT ON commands BEGIN
+                INSERT INTO commands_fts(rowid, command) VALUES (new.id, new.command);
+            END",
+        )?;
+        self.conn.execute(
+            r"CREATE TRIGGER IF NOT EXISTS commands_fts_delete AFTER DELETE ON commands BEGIN
+                INSERT INTO commands_fts(commands_fts, rowid, command)
+                VALUES ('delete', old.id, old.command);
+            END",
+        )?;
+        self.conn.execute(
+            r"CREATE TRIGGER IF NOT EXISTS commands_fts_update AFTER UPDATE OF command ON commands BEGIN
+                INSERT INTO commands_fts(commands_fts, rowid, command)
+                VALUES ('delete', old.id, old.command);
                 INSERT INTO commands_fts(rowid, command) VALUES (new.id, new.command);
             END",
         )?;
@@ -1522,12 +1804,7 @@ impl HistoryDb {
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_interactive_allowlist_audit_timestamp ON interactive_allowlist_audit(timestamp)")?;
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_interactive_allowlist_audit_option_type ON interactive_allowlist_audit(option_type)")?;
 
-        // Record schema version.
-        // Use INSERT OR REPLACE so that reopening a file-backed database whose
-        // pager already contains the schema_version row does not fail with a
-        // PRIMARY KEY constraint error (fsqlite may replay `create_v1_schema`
-        // when the schema_version table appears empty in the in-memory catalog
-        // but its B-tree pages are already populated on disk).
+        // Record the current schema version idempotently.
         self.conn.execute_with_params(
             "INSERT OR REPLACE INTO schema_version (version, description, last_prune_at) VALUES (?1, ?2, NULL)",
             &[
@@ -1556,6 +1833,9 @@ impl HistoryDb {
         }
         if from_version < 6 {
             self.migrate_v5_to_v6()?;
+        }
+        if from_version < 7 {
+            self.migrate_v6_to_v7()?;
         }
 
         // Ensure we're at the expected version
@@ -1741,6 +2021,149 @@ impl HistoryDb {
         Ok(())
     }
 
+    fn migrate_v6_to_v7(&self) -> Result<(), HistoryError> {
+        // fsqlite 0.1.17's stored commands schema can be readable but unsafe
+        // for stock SQLite's ALTER TABLE rewrite. Rebuild the canonical table
+        // into a fresh stock page image instead of altering that catalog row.
+        self.conn.execute("PRAGMA foreign_keys=OFF;")?;
+        self.conn.execute("BEGIN IMMEDIATE;")?;
+        let result = (|| -> Result<(), HistoryError> {
+            let columns = self.conn.query("PRAGMA table_info(commands)")?;
+            let has_event_id = columns
+                .iter()
+                .any(|row| sv_to_string(&row.values()[1]) == "event_id");
+            let has_event_digest = columns
+                .iter()
+                .any(|row| sv_to_string(&row.values()[1]) == "event_digest");
+            if has_event_id != has_event_digest {
+                return Err(HistoryError::IntegrityCheckFailed(
+                    "pre-v7 commands table has only one durable event identity column".to_string(),
+                ));
+            }
+            let source_count = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM commands")
+                .map(|row| sv_to_i64(&row.values()[0]))?;
+
+            self.conn
+                .execute("DROP TRIGGER IF EXISTS commands_fts_insert")?;
+            self.conn
+                .execute("DROP TRIGGER IF EXISTS commands_fts_delete")?;
+            self.conn
+                .execute("DROP TRIGGER IF EXISTS commands_fts_update")?;
+            self.conn.execute("DROP TABLE IF EXISTS commands_fts")?;
+            self.conn.execute(
+                r"CREATE TABLE __dcg_commands_v7_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    agent_type TEXT NOT NULL,
+                    working_dir TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    command_hash TEXT NOT NULL,
+                    outcome TEXT NOT NULL CHECK (outcome IN ('allow', 'deny', 'warn', 'bypass')),
+                    pack_id TEXT,
+                    pattern_name TEXT,
+                    rule_id TEXT,
+                    eval_duration_us INTEGER DEFAULT 0,
+                    session_id TEXT,
+                    exit_code INTEGER,
+                    parent_command_id INTEGER REFERENCES commands(id),
+                    hostname TEXT,
+                    allowlist_layer TEXT,
+                    bypass_code TEXT,
+                    event_id BLOB CHECK(event_id IS NULL OR length(event_id) = 16),
+                    event_digest BLOB CHECK(event_digest IS NULL OR length(event_digest) = 32)
+                )",
+            )?;
+            let event_projection = if has_event_id {
+                "event_id, event_digest"
+            } else {
+                "NULL, NULL"
+            };
+            self.conn.execute(&format!(
+                "INSERT INTO __dcg_commands_v7_new (
+                    id, timestamp, agent_type, working_dir, command, command_hash,
+                    outcome, pack_id, pattern_name, rule_id, eval_duration_us,
+                    session_id, exit_code, parent_command_id, hostname,
+                    allowlist_layer, bypass_code, event_id, event_digest
+                 )
+                 SELECT
+                    id, timestamp, agent_type, working_dir, command, command_hash,
+                    outcome, pack_id, pattern_name, rule_id, eval_duration_us,
+                    session_id, exit_code, parent_command_id, hostname,
+                    allowlist_layer, bypass_code, {event_projection}
+                 FROM commands ORDER BY id"
+            ))?;
+            let copied_count = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM __dcg_commands_v7_new")
+                .map(|row| sv_to_i64(&row.values()[0]))?;
+            if copied_count != source_count {
+                return Err(HistoryError::IntegrityCheckFailed(format!(
+                    "v7 commands rebuild copied {copied_count} of {source_count} rows"
+                )));
+            }
+
+            self.conn.execute(
+                "DROP TABLE commands;
+                 ALTER TABLE __dcg_commands_v7_new RENAME TO commands;",
+            )?;
+            self.ensure_command_indexes()?;
+            self.conn.execute(
+                r"CREATE VIRTUAL TABLE commands_fts USING fts5(
+                    command,
+                    content='commands',
+                    content_rowid='id'
+                )",
+            )?;
+            self.conn.execute(
+                r"CREATE TRIGGER commands_fts_insert AFTER INSERT ON commands BEGIN
+                    INSERT INTO commands_fts(rowid, command) VALUES (new.id, new.command);
+                END",
+            )?;
+            self.conn.execute(
+                r"CREATE TRIGGER commands_fts_delete AFTER DELETE ON commands BEGIN
+                    INSERT INTO commands_fts(commands_fts, rowid, command)
+                    VALUES ('delete', old.id, old.command);
+                END",
+            )?;
+            self.conn.execute(
+                r"CREATE TRIGGER commands_fts_update AFTER UPDATE OF command ON commands BEGIN
+                    INSERT INTO commands_fts(commands_fts, rowid, command)
+                    VALUES ('delete', old.id, old.command);
+                    INSERT INTO commands_fts(rowid, command) VALUES (new.id, new.command);
+                END",
+            )?;
+            self.conn
+                .execute("INSERT INTO commands_fts(commands_fts) VALUES ('rebuild')")?;
+            self.conn.execute_with_params(
+                "INSERT OR REPLACE INTO schema_version (version, description) VALUES (?1, ?2)",
+                &[
+                    SqliteValue::Integer(7),
+                    text_sv("Use stock SQLite and durable event identities"),
+                ],
+            )?;
+            Ok(())
+        })();
+        let transaction_result = match result {
+            Ok(()) => self.conn.execute("COMMIT;").map_err(HistoryError::from),
+            Err(error) => {
+                let _ = self.conn.execute("ROLLBACK;");
+                Err(error)
+            }
+        };
+        if transaction_result.is_err() {
+            let _ = self.conn.execute("ROLLBACK;");
+        }
+        let foreign_keys_result = self
+            .conn
+            .execute("PRAGMA foreign_keys=ON;")
+            .map_err(HistoryError::from);
+        transaction_result?;
+        foreign_keys_result?;
+        quick_check(&self.conn)
+    }
+
     // ========================================================================
     // Batch Operations
     // ========================================================================
@@ -1758,8 +2181,6 @@ impl HistoryDb {
         }
 
         // Use BEGIN IMMEDIATE for reliable single-writer batching.
-        // BEGIN CONCURRENT is available in fsqlite for multi-writer MVCC scenarios,
-        // but the HistoryWriter uses a single connection so IMMEDIATE is sufficient.
         self.conn.execute("BEGIN IMMEDIATE;")?;
 
         let result = (|| -> Result<(), HistoryError> {
@@ -1768,9 +2189,7 @@ impl HistoryDb {
                 let timestamp = entry.timestamp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
                 let eval_duration_us = i64::try_from(entry.eval_duration_us).unwrap_or(i64::MAX);
 
-                // Use inline_params + execute to avoid execute_with_params
-                // nesting auto-transaction inside our explicit BEGIN IMMEDIATE.
-                let sql = inline_params(
+                self.conn.execute_with_params(
                     r"INSERT INTO commands (
                         timestamp, agent_type, working_dir, command, command_hash,
                         outcome, pack_id, pattern_name, eval_duration_us,
@@ -1797,8 +2216,7 @@ impl HistoryDb {
                         opt_string_to_sv(entry.bypass_code.as_ref()),
                         opt_string_to_sv(entry.get_rule_id().as_ref()),
                     ],
-                );
-                self.conn.execute(&sql)?;
+                )?;
             }
             Ok(())
         })();
@@ -1977,9 +2395,9 @@ impl HistoryDb {
     /// Returns an error if any check query fails.
     pub fn check_health(&self) -> Result<CheckResult, HistoryError> {
         // Integrity check
-        let integrity_row = self.conn.query_row("PRAGMA integrity_check")?;
-        let integrity_check = sv_to_string(&integrity_row.values()[0]);
-        let integrity_ok = integrity_check == "ok";
+        let integrity_results = collect_integrity_results(&self.conn, "PRAGMA integrity_check")?;
+        let integrity_ok = integrity_results_ok(&integrity_results);
+        let integrity_check = integrity_results.join("; ");
 
         // Foreign key check
         let fk_rows = self.conn.query("PRAGMA foreign_key_check")?;
@@ -1989,10 +2407,15 @@ impl HistoryDb {
         let cmd_row = self.conn.query_row("SELECT COUNT(*) FROM commands")?;
         let commands_count = u64::try_from(sv_to_i64(&cmd_row.values()[0])).unwrap_or(0);
 
-        // FrankenSQLite's FTS5 fallback does not reliably collapse COUNT(*)
-        // over virtual tables to a single aggregate row, so count by scanning.
-        let fts_count = u64::try_from(self.conn.query("SELECT rowid FROM commands_fts")?.len())
-            .unwrap_or(u64::MAX);
+        let fts_row = self.conn.query_row("SELECT COUNT(*) FROM commands_fts")?;
+        let fts_count = u64::try_from(sv_to_i64(&fts_row.values()[0])).unwrap_or(u64::MAX);
+        let fts_integrity_ok = self
+            .conn
+            .execute(
+                "INSERT INTO commands_fts(commands_fts, rank)
+                 VALUES ('integrity-check', 1)",
+            )
+            .is_ok();
 
         // Journal mode
         let jm_row = self.conn.query_row("PRAGMA journal_mode")?;
@@ -2023,7 +2446,8 @@ impl HistoryDb {
             foreign_key_violations,
             commands_count,
             fts_count,
-            fts_in_sync: commands_count == fts_count,
+            fts_in_sync: commands_count == fts_count && fts_integrity_ok,
+            fts_integrity_ok,
             journal_mode,
             file_size_bytes,
             wal_size_bytes,
@@ -2047,36 +2471,10 @@ impl HistoryDb {
     ///
     /// Returns an error if the rebuild fails.
     pub fn rebuild_fts(&self) -> Result<u64, HistoryError> {
-        // FrankenSQLite currently rejects recreating a live VTAB with the same
-        // name while the DROP is still staged inside a transaction. Clear and
-        // repopulate the existing FTS table instead of dropping/recreating it.
         self.conn
-            .execute("DROP TRIGGER IF EXISTS commands_fts_insert")?;
-        self.conn
-            .execute("DROP TRIGGER IF EXISTS commands_fts_delete")?;
-        self.conn
-            .execute("DROP TRIGGER IF EXISTS commands_fts_update")?;
-
-        self.conn.execute("DELETE FROM commands_fts")?;
-
-        // fsqlite FTS5 does not support the control-column rebuild syntax, so
-        // repopulate the index row-by-row.
-        let rows = self.conn.query("SELECT id, command FROM commands")?;
-        for row in &rows {
-            let vals = row.values();
-            self.conn.execute_with_params(
-                "INSERT INTO commands_fts(rowid, command) VALUES (?1, ?2)",
-                &[vals[0].clone(), vals[1].clone()],
-            )?;
-        }
-
-        self.conn.execute(
-            r"CREATE TRIGGER commands_fts_insert AFTER INSERT ON commands BEGIN
-                INSERT INTO commands_fts(rowid, command) VALUES (new.id, new.command);
-            END",
-        )?;
-
-        Ok(u64::try_from(self.conn.query("SELECT rowid FROM commands_fts")?.len()).unwrap_or(0))
+            .execute("INSERT INTO commands_fts(commands_fts) VALUES ('rebuild')")?;
+        let row = self.conn.query_row("SELECT COUNT(*) FROM commands_fts")?;
+        Ok(u64::try_from(sv_to_i64(&row.values()[0])).unwrap_or(0))
     }
 
     /// Check and optionally repair database health issues.
@@ -2112,8 +2510,8 @@ impl HistoryDb {
 
     /// Create a backup of the database to the specified path.
     ///
-    /// Uses `VACUUM INTO` for a consistent backup. Optionally compresses
-    /// the output with gzip.
+    /// Uses SQLite's online backup API for a consistent snapshot without a
+    /// hook-exit checkpoint. Optionally compresses the snapshot with gzip.
     ///
     /// # Errors
     ///
@@ -2123,35 +2521,34 @@ impl HistoryDb {
 
         let start = Instant::now();
 
-        // Checkpoint first to minimize WAL size
-        self.checkpoint()?;
+        let nonce = hex_bytes(&rand::random::<[u8; 8]>());
+        let output_name = output_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("history-backup");
+        let temp_db = output_path.with_file_name(format!(".{output_name}.{nonce}.db.tmp"));
+        create_private_empty_file(&temp_db)?;
+        self.conn
+            .inner()
+            .backup(rusqlite::MAIN_DB, &temp_db, None)?;
+        sync_file(&temp_db)?;
 
         if compress {
-            // For compression, we need to vacuum to a temp file first
-            let temp_path = output_path.with_extension("db.tmp");
-
-            // VACUUM INTO creates a clean copy
-            self.conn.execute_with_params(
-                "VACUUM INTO ?1",
-                &[text_sv(temp_path.to_string_lossy().to_string())],
-            )?;
-
-            // Compress the temp file to the final path
-            let temp_file = std::fs::File::open(&temp_path)?;
-            let final_file = std::fs::File::create(output_path)?;
+            let compressed_temp =
+                output_path.with_file_name(format!(".{output_name}.{nonce}.compressed.tmp"));
+            let temp_file = std::fs::File::open(&temp_db)?;
+            let final_file = create_private_empty_file(&compressed_temp)?;
             let mut encoder =
                 flate2::write::GzEncoder::new(final_file, flate2::Compression::default());
             std::io::copy(&mut std::io::BufReader::new(temp_file), &mut encoder)?;
-            encoder.finish()?;
-
-            // Clean up temp file
-            let _ = std::fs::remove_file(&temp_path);
+            encoder.finish()?.sync_all()?;
+            atomicwrites::move_atomic(&compressed_temp, output_path)?;
         } else {
-            // Direct VACUUM INTO
-            self.conn.execute_with_params(
-                "VACUUM INTO ?1",
-                &[text_sv(output_path.to_string_lossy().to_string())],
-            )?;
+            atomicwrites::move_atomic(&temp_db, output_path)?;
+        }
+
+        if temp_db.exists() {
+            std::fs::remove_file(&temp_db)?;
         }
 
         let backup_size_bytes = std::fs::metadata(output_path)?.len();
@@ -2163,11 +2560,10 @@ impl HistoryDb {
             // Skip verification for compressed backups (would need to decompress)
             false
         } else {
-            // Verify uncompressed backups via FrankenSQLite
-            let path_str = output_path.to_string_lossy().to_string();
-            Connection::open(&path_str)
-                .and_then(|conn| conn.query_row("PRAGMA integrity_check"))
-                .map(|row| sv_to_string(&row.values()[0]) == "ok")
+            Connection::open(output_path)
+                .map_err(HistoryError::from)
+                .and_then(|conn| collect_integrity_results(&conn, "PRAGMA integrity_check"))
+                .map(|results| integrity_results_ok(&results))
                 .unwrap_or(false)
         };
 
@@ -2233,7 +2629,7 @@ impl HistoryDb {
             ));
         }
 
-        let rows = self.conn.query(&inline_params(&sql, &params))?;
+        let rows = self.conn.query_with_params(&sql, &params)?;
 
         let mut entries = Vec::new();
         for row in &rows {
@@ -2458,13 +2854,13 @@ impl HistoryDb {
 
         // Get deny counts per pattern
         let mut deny_counts: HashMap<(String, Option<String>), u64> = HashMap::new();
-        let deny_rows = self.conn.query(&inline_params(
+        let deny_rows = self.conn.query_with_params(
             "SELECT pattern_name, pack_id, COUNT(*) FROM commands
              WHERE timestamp >= ?1 AND timestamp < ?2
              AND outcome = 'deny' AND pattern_name IS NOT NULL
              GROUP BY pattern_name, pack_id",
             ts_params,
-        ))?;
+        )?;
         for row in &deny_rows {
             let vals = row.values();
             let pattern = sv_to_string(&vals[0]);
@@ -2475,13 +2871,13 @@ impl HistoryDb {
 
         // Get bypass counts per pattern
         let mut bypass_counts: HashMap<(String, Option<String>), u64> = HashMap::new();
-        let bypass_rows = self.conn.query(&inline_params(
+        let bypass_rows = self.conn.query_with_params(
             "SELECT pattern_name, pack_id, COUNT(*) FROM commands
              WHERE timestamp >= ?1 AND timestamp < ?2
              AND outcome = 'bypass' AND pattern_name IS NOT NULL
              GROUP BY pattern_name, pack_id",
             ts_params,
-        ))?;
+        )?;
         for row in &bypass_rows {
             let vals = row.values();
             let pattern = sv_to_string(&vals[0]);
@@ -2571,12 +2967,12 @@ impl HistoryDb {
         since_ts: &str,
         end_ts: &str,
     ) -> Result<Vec<String>, HistoryError> {
-        let rows = self.conn.query(&inline_params(
+        let rows = self.conn.query_with_params(
             "SELECT DISTINCT pack_id FROM commands
              WHERE timestamp >= ?1 AND timestamp < ?2
              AND pack_id IS NOT NULL",
             &[text_sv(since_ts.to_string()), text_sv(end_ts.to_string())],
-        ))?;
+        )?;
         let mut packs = Vec::new();
         for row in &rows {
             packs.push(sv_to_string(&row.values()[0]));
@@ -2605,14 +3001,14 @@ impl HistoryDb {
             ("chmod 777", "World-writable permissions"),
         ];
 
-        let rows = self.conn.query(&inline_params(
+        let rows = self.conn.query_with_params(
             "SELECT command, timestamp, working_dir FROM commands
              WHERE timestamp >= ?1 AND timestamp < ?2
              AND outcome = 'allow'
              ORDER BY timestamp DESC
              LIMIT 1000",
             &[text_sv(since_ts.to_string()), text_sv(end_ts.to_string())],
-        ))?;
+        )?;
 
         for row in &rows {
             let vals = row.values();
@@ -2760,9 +3156,8 @@ impl HistoryDb {
 
         // Query for main aggregates
         let limit_i64 = i64::try_from(limit).unwrap_or(100);
-        // fsqlite does not support SUM(CASE WHEN ...) with GROUP BY.
-        // Use two separate queries and merge bypass counts in Rust.
-        let rows = self.conn.query(&inline_params(
+        // Use separate aggregate queries and merge bypass counts in Rust.
+        let rows = self.conn.query_with_params(
             r"SELECT
                 rule_id,
                 COUNT(*) as total_hits,
@@ -2776,12 +3171,12 @@ impl HistoryDb {
              ORDER BY total_hits DESC
              LIMIT ?2",
             &[text_sv(since_ts.clone()), SqliteValue::Integer(limit_i64)],
-        ))?;
+        )?;
         // Bypass counts per rule
-        let bypass_rows = self.conn.query(&inline_params(
+        let bypass_rows = self.conn.query_with_params(
             "SELECT rule_id, COUNT(*) FROM commands WHERE rule_id IS NOT NULL AND outcome = 'bypass' AND timestamp >= ?1 GROUP BY rule_id",
             &[text_sv(since_ts)],
-        ))?;
+        )?;
         let bypass_map: HashMap<String, i64> = bypass_rows
             .iter()
             .map(|r| (sv_to_string(&r.values()[0]), sv_to_i64(&r.values()[1])))
@@ -2845,10 +3240,9 @@ impl HistoryDb {
         &self,
         rule_id: &str,
     ) -> Result<Option<RuleMetrics>, HistoryError> {
-        // fsqlite does not support SUM(CASE WHEN ...) or scalar subqueries
-        // mixed with aggregates. Use two separate queries.
+        // Keep the aggregate queries separate for a simple typed result shape.
         let params = &[text_sv(rule_id.to_string())];
-        let result = self.conn.query_row(&inline_params(
+        let result = self.conn.query_row_with_params(
             r"SELECT
                 COUNT(*) as total_hits,
                 MIN(timestamp) as first_seen,
@@ -2857,7 +3251,7 @@ impl HistoryDb {
              FROM commands
              WHERE rule_id = ?1",
             params,
-        ));
+        );
 
         match result {
             Ok(row) => {
@@ -2872,10 +3266,10 @@ impl HistoryDb {
                 // Separate query for bypass count
                 let bypass_count = self
                     .conn
-                    .query_row(&inline_params(
+                    .query_row_with_params(
                         "SELECT COUNT(*) FROM commands WHERE rule_id = ?1 AND outcome = 'bypass'",
                         params,
-                    ))
+                    )
                     .map(|r| sv_to_i64(&r.values()[0]))
                     .unwrap_or(0);
                 let overrides = u64::try_from(bypass_count).unwrap_or(0);
@@ -2916,7 +3310,7 @@ impl HistoryDb {
                     is_anomaly,
                 }))
             }
-            Err(FrankenError::QueryReturnedNoRows) => Ok(None),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(HistoryError::Sqlite(e)),
         }
     }
@@ -2933,9 +3327,8 @@ impl HistoryDb {
     pub fn get_noisiest_rules(&self, limit: usize) -> Result<Vec<RuleMetrics>, HistoryError> {
         let min_hits = i64::try_from(RuleMetrics::MIN_HITS_FOR_TREND).unwrap_or(5);
 
-        // fsqlite does not support SUM(CASE WHEN ...) with GROUP BY.
-        // Use two queries and merge bypass counts in Rust, then sort.
-        let rows = self.conn.query(&inline_params(
+        // Use two aggregate queries and merge bypass counts in Rust, then sort.
+        let rows = self.conn.query_with_params(
             r"SELECT
                 rule_id,
                 COUNT(*) as total_hits,
@@ -2947,7 +3340,7 @@ impl HistoryDb {
              GROUP BY rule_id
              HAVING total_hits >= ?1",
             &[SqliteValue::Integer(min_hits)],
-        ))?;
+        )?;
         let bypass_rows = self.conn.query(
             "SELECT rule_id, COUNT(*) FROM commands WHERE rule_id IS NOT NULL AND outcome = 'bypass' GROUP BY rule_id",
         )?;
@@ -3172,7 +3565,7 @@ impl HistoryDb {
             i64::try_from(limit).unwrap_or(i64::MAX),
         ));
 
-        let rows = self.conn.query(&inline_params(&sql, &params))?;
+        let rows = self.conn.query_with_params(&sql, &params)?;
 
         let mut entries = Vec::new();
         for row in &rows {
@@ -3298,7 +3691,7 @@ impl HistoryDb {
             i64::try_from(limit).unwrap_or(i64::MAX),
         ));
 
-        let rows = self.conn.query(&inline_params(&sql, &params))?;
+        let rows = self.conn.query_with_params(&sql, &params)?;
 
         let mut entries = Vec::new();
         for row in &rows {
@@ -4039,20 +4432,21 @@ mod tests {
     fn test_commands_table_columns() {
         let db = HistoryDb::open_in_memory().unwrap();
 
-        // Verify columns exist by selecting them (fsqlite PRAGMA table_info
-        // may return empty results for in-memory databases).
-        let row = db.conn.query_row(
-            "SELECT id, timestamp, agent_type, working_dir, command, command_hash,
-                        outcome, eval_duration_us, session_id, exit_code,
-                        parent_command_id, hostname
-                 FROM commands LIMIT 0",
-        );
-        // The query should parse successfully even with no data (LIMIT 0).
-        // If any column didn't exist, this would fail with "no such column".
-        assert!(
-            row.is_ok() || matches!(row, Err(FrankenError::QueryReturnedNoRows)),
-            "all expected columns should exist in commands table"
-        );
+        let columns = db.conn.query("PRAGMA table_info(commands)").unwrap();
+        let names: Vec<String> = columns
+            .iter()
+            .map(|row| sv_to_string(&row.values()[1]))
+            .collect();
+        for expected in [
+            "id",
+            "timestamp",
+            "command",
+            "outcome",
+            "event_id",
+            "event_digest",
+        ] {
+            assert!(names.iter().any(|name| name == expected));
+        }
     }
 
     #[test]
@@ -4449,11 +4843,9 @@ mod tests {
         })
         .unwrap();
 
-        // Search for git commands using LIKE (fsqlite's FTS5 MATCH operator does
-        // not correctly handle aggregation in the fallback execution path).
         let count = db
             .conn
-            .query("SELECT rowid FROM commands_fts WHERE command LIKE '%git%'")
+            .query("SELECT rowid FROM commands_fts WHERE commands_fts MATCH 'git'")
             .map(|rows| rows.len())
             .unwrap();
 
@@ -4697,9 +5089,14 @@ mod tests {
             )
             .unwrap();
 
-        // Note: fsqlite does not enforce CHECK constraints at this time,
-        // so we only verify valid outcomes can be inserted. Application-level
-        // validation in CommandEntry::outcome ensures correctness.
+        let invalid = db.conn.execute(
+            "INSERT INTO commands (timestamp, agent_type, working_dir, command, command_hash, outcome)
+             VALUES ('2026-01-01T00:00:00Z', 'test', '/test', 'cmd', 'hash', 'invalid')",
+        );
+        assert!(
+            invalid.is_err(),
+            "stock SQLite must enforce CHECK constraints"
+        );
     }
 
     #[test]
@@ -5349,6 +5746,31 @@ mod tests {
         assert_eq!(health2.commands_count, 4);
         assert_eq!(health2.fts_count, 4);
         assert!(health2.fts_in_sync);
+    }
+
+    #[test]
+    fn health_check_detects_same_count_stale_fts_index() {
+        let db = HistoryDb::open_in_memory().unwrap();
+        db.log_command(&CommandEntry {
+            command: "git status".to_string(),
+            outcome: Outcome::Allow,
+            ..Default::default()
+        })
+        .unwrap();
+
+        db.conn
+            .execute(
+                "DROP TRIGGER commands_fts_update;
+                 UPDATE commands SET command = 'git branch';",
+            )
+            .unwrap();
+
+        let health = db.check_health().unwrap();
+        assert!(health.integrity_ok);
+        assert_eq!(health.commands_count, 1);
+        assert_eq!(health.fts_count, 1);
+        assert!(!health.fts_integrity_ok);
+        assert!(!health.fts_in_sync);
     }
 
     #[test]
@@ -6450,103 +6872,438 @@ mod tests {
         assert_eq!(m.previous_period_hits, 0);
     }
 
-    // ========================================================================
-    // inline_params correctness tests (git_safety_guard-tovy)
-    // ========================================================================
+    #[test]
+    fn v6_migration_preserves_snapshot_and_rebuilds_stock_fts() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("history.db");
+        let legacy = rusqlite::Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                r"CREATE TABLE schema_version (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    description TEXT NOT NULL,
+                    last_prune_at TEXT
+                );
+                INSERT INTO schema_version(version, description) VALUES (6, 'legacy');
+                CREATE TABLE commands (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    agent_type TEXT NOT NULL,
+                    working_dir TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    command_hash TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    pack_id TEXT,
+                    pattern_name TEXT,
+                    rule_id TEXT,
+                    eval_duration_us INTEGER DEFAULT 0,
+                    session_id TEXT,
+                    exit_code INTEGER,
+                    parent_command_id INTEGER,
+                    hostname TEXT,
+                    allowlist_layer TEXT,
+                    bypass_code TEXT
+                );
+                CREATE VIRTUAL TABLE commands_fts USING fts5(
+                    command, content='commands', content_rowid='id'
+                );
+                CREATE TRIGGER commands_fts_insert AFTER INSERT ON commands BEGIN
+                    INSERT INTO commands_fts(rowid, command) VALUES (new.id, new.command);
+                END;
+                INSERT INTO commands(
+                    timestamp, agent_type, working_dir, command, command_hash, outcome
+                ) VALUES ('2026-01-01T00:00:00.000Z', 'codex', '/tmp', 'git status', 'hash', 'allow');",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let db = HistoryDb::open(Some(path)).unwrap();
+        assert_eq!(db.get_schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(db.count_commands().unwrap(), 1);
+        let health = db.check_health().unwrap();
+        assert!(health.integrity_ok);
+        assert!(health.fts_integrity_ok);
+        assert!(health.fts_in_sync);
+        let backups: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".pre-v6-"))
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(backups.len(), 1);
+
+        let snapshot = rusqlite::Connection::open_with_flags(
+            &backups[0],
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let snapshot_version: i64 = snapshot
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(snapshot_version, 6);
+        let snapshot_row: (String, String, String, String) = snapshot
+            .query_row(
+                "SELECT timestamp, agent_type, command, outcome FROM commands",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            snapshot_row,
+            (
+                "2026-01-01T00:00:00.000Z".to_string(),
+                "codex".to_string(),
+                "git status".to_string(),
+                "allow".to_string(),
+            )
+        );
+        let snapshot_fts_count: i64 = snapshot
+            .query_row(
+                "SELECT COUNT(*) FROM commands_fts WHERE commands_fts MATCH 'status'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(snapshot_fts_count, 1);
+        let event_id_columns: i64 = snapshot
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('commands') WHERE name = 'event_id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_id_columns, 0);
+    }
 
     #[test]
-    fn inline_params_substitutes_in_template_order() {
-        let sql = "SELECT * FROM t WHERE a = ?1 AND b = ?2 AND c = ?3";
-        let params = vec![
-            SqliteValue::Integer(10),
-            SqliteValue::Text("hi".into()),
-            SqliteValue::Null,
-        ];
-        let out = inline_params(sql, &params);
+    fn v6_positive_rootpage_fts_is_retired_after_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("legacy-positive-rootpage.db");
+        let legacy = rusqlite::Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                r"CREATE TABLE schema_version (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    description TEXT NOT NULL,
+                    last_prune_at TEXT
+                );
+                INSERT INTO schema_version(version, description) VALUES (6, 'legacy fsqlite');
+                CREATE TABLE commands (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    agent_type TEXT NOT NULL,
+                    working_dir TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    command_hash TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    pack_id TEXT,
+                    pattern_name TEXT,
+                    rule_id TEXT,
+                    eval_duration_us INTEGER DEFAULT 0,
+                    session_id TEXT,
+                    exit_code INTEGER,
+                    parent_command_id INTEGER,
+                    hostname TEXT,
+                    allowlist_layer TEXT,
+                    bypass_code TEXT
+                );
+                CREATE TABLE commands_fts(command TEXT);
+                CREATE TRIGGER commands_fts_insert AFTER INSERT ON commands BEGIN
+                    INSERT INTO commands_fts(rowid, command) VALUES (new.id, new.command);
+                END;
+                INSERT INTO commands(
+                    timestamp, agent_type, working_dir, command, command_hash, outcome
+                ) VALUES ('2026-01-01T00:00:00.000Z', 'codex', '/tmp', 'git status', 'hash', 'allow');
+                PRAGMA writable_schema=ON;
+                UPDATE sqlite_schema
+                   SET sql = 'CREATE VIRTUAL TABLE commands_fts USING fts5(command, content=''commands'', content_rowid=''id'')'
+                 WHERE name = 'commands_fts';
+                PRAGMA schema_version=123;
+                PRAGMA writable_schema=OFF;",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let incompatible = rusqlite::Connection::open(&path).unwrap();
+        let legacy_rootpage: i64 = incompatible
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'commands_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(legacy_rootpage > 0);
+        assert!(
+            incompatible
+                .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+                .is_err()
+        );
+        drop(incompatible);
+
+        let db = HistoryDb::open(Some(path)).unwrap();
+        assert_eq!(db.get_schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(db.count_commands().unwrap(), 1);
+        let health = db.check_health().unwrap();
+        assert!(health.integrity_ok);
+        assert!(health.fts_integrity_ok);
+        assert!(health.fts_in_sync);
+
+        let backups: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".pre-v6-"))
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let snapshot = rusqlite::Connection::open(&backups[0]).unwrap();
+        let snapshot_catalog: (i64, String) = snapshot
+            .query_row(
+                "SELECT rootpage, sql FROM sqlite_schema WHERE name = 'commands_fts'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(snapshot_catalog.0 > 0);
+        assert!(snapshot_catalog.1.contains("CREATE VIRTUAL TABLE"));
+        let snapshot_version: i64 = snapshot
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(snapshot_version, 6);
+        let snapshot_command: String = snapshot
+            .query_row("SELECT command FROM commands", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(snapshot_command, "git status");
+        drop(snapshot);
+
+        let inspection_copy = temp.path().join("snapshot-inspection.db");
+        std::fs::copy(&backups[0], &inspection_copy).unwrap();
+        let inspection = rusqlite::Connection::open(&inspection_copy).unwrap();
+        inspection
+            .execute_batch(
+                "PRAGMA writable_schema=ON;
+                 UPDATE sqlite_schema SET sql='CREATE TABLE commands_fts(command TEXT)'
+                  WHERE name='commands_fts';
+                 PRAGMA schema_version=124;
+                 PRAGMA writable_schema=OFF;",
+            )
+            .unwrap();
+        drop(inspection);
+        let inspection = rusqlite::Connection::open(&inspection_copy).unwrap();
+        let materialized_command: String = inspection
+            .query_row("SELECT command FROM commands_fts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(materialized_command, "git status");
+    }
+
+    #[test]
+    fn authentic_fsqlite_0_1_17_v6_database_migrates_to_stock_sqlite() {
+        use base64::Engine as _;
+        use std::io::Read as _;
+
+        // Generated by unmodified upstream commit a9edb9a using its locked
+        // fsqlite 0.1.17 writer. The source database contains one sanitized
+        // hook decision and no sidecar state. This digest identifies the exact
+        // pre-migration SQLite page image.
+        let encoded: String = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fsqlite-0.1.17-history-v6.db.gz.b64"
+        ))
+        .split_whitespace()
+        .collect();
+        let compressed = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+        let mut image = Vec::new();
+        decoder.read_to_end(&mut image).unwrap();
         assert_eq!(
-            out,
-            "SELECT * FROM t WHERE a = 10 AND b = 'hi' AND c = NULL"
+            hex_bytes(&Sha256::digest(&image)),
+            "a2b6d2b6c2de7c9dd667208964a07ee84d1f174de13babf76e8a3f79dad4ee19"
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("fsqlite-0.1.17-v6.db");
+        std::fs::write(&path, image).unwrap();
+
+        let legacy_check = Connection::open(&path).unwrap();
+        assert!(
+            legacy_check.query("PRAGMA quick_check").is_err(),
+            "stock SQLite must reproduce the legacy FTS corruption"
+        );
+        drop(legacy_check);
+
+        let legacy = rusqlite::Connection::open(&path).unwrap();
+        let (legacy_rootpage, legacy_sql): (i64, String) = legacy
+            .query_row(
+                "SELECT rootpage, sql FROM sqlite_schema WHERE name='commands_fts'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(legacy_rootpage, 0);
+        assert!(legacy_sql.contains("CREATE VIRTUAL TABLE"));
+        let legacy_row: (String, String, String, String) = legacy
+            .query_row(
+                "SELECT agent_type, working_dir, command, outcome FROM commands",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            legacy_row,
+            (
+                "codex-cli".to_string(),
+                "/private/tmp".to_string(),
+                "git status".to_string(),
+                "allow".to_string(),
+            )
+        );
+        drop(legacy);
+
+        let db = HistoryDb::open(Some(path)).unwrap();
+        assert_eq!(db.get_schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(db.count_commands().unwrap(), 1);
+        let health = db.check_health().unwrap();
+        assert!(health.integrity_ok);
+        assert!(health.fts_integrity_ok);
+        assert!(health.fts_in_sync);
+        let migrated = db
+            .query_commands_for_export(&ExportOptions::default())
+            .unwrap();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].command, "git status");
+        let command_schema = db
+            .conn
+            .query_row("SELECT sql FROM sqlite_schema WHERE name='commands'")
+            .map(|row| sv_to_string(&row.values()[0]))
+            .unwrap();
+        assert!(command_schema.contains("event_id BLOB"));
+        assert!(!command_schema.contains("__dcg_commands_v7_new"));
+        let foreign_keys = db.conn.query("PRAGMA foreign_key_list(commands)").unwrap();
+        assert!(foreign_keys.iter().any(|row| {
+            row.values().get(2) == Some(&SqliteValue::Text("commands".to_string()))
+        }));
+        let index_names: Vec<_> = db
+            .conn
+            .query("PRAGMA index_list(commands)")
+            .unwrap()
+            .iter()
+            .map(|row| sv_to_string(&row.values()[1]))
+            .collect();
+        for expected in [
+            "idx_commands_timestamp",
+            "idx_commands_outcome",
+            "idx_commands_command_hash",
+            "idx_commands_event_id",
+            "idx_commands_command_hash_outcome_timestamp",
+            "idx_commands_rule_outcome_timestamp",
+        ] {
+            assert!(
+                index_names.iter().any(|name| name == expected),
+                "{expected}"
+            );
+        }
+        let mut post_migration = test_entry();
+        post_migration.command = "post-migration-write".to_string();
+        assert_eq!(db.log_command(&post_migration).unwrap(), 2);
+        assert!(db.check_health().unwrap().fts_in_sync);
+        drop(db);
+
+        let backups: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".pre-v6-"))
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let snapshot = rusqlite::Connection::open(&backups[0]).unwrap();
+        snapshot
+            .execute_batch("PRAGMA writable_schema=ON;")
+            .unwrap();
+        let snapshot_version: i64 = snapshot
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let snapshot_command: String = snapshot
+            .query_row("SELECT command FROM commands", [], |row| row.get(0))
+            .unwrap();
+        let snapshot_fts_sql: String = snapshot
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='commands_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(snapshot_version, 6);
+        assert_eq!(snapshot_command, "git status");
+        assert_eq!(snapshot_fts_sql, legacy_sql);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_history_storage_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let history_dir = temp.path().join("history-private");
+        let db_path = history_dir.join("history.db");
+        let spool = crate::history::HistorySpool::for_db(db_path.clone());
+        spool.publish(&test_entry()).unwrap();
+        let db = HistoryDb::open(Some(db_path.clone())).unwrap();
+        drop(db);
+
+        assert_eq!(
+            std::fs::metadata(&history_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 
     #[test]
-    fn inline_params_substituted_value_is_not_rescanned() {
-        // The bug: a value containing literal `?1` text used to be re-scanned
-        // and re-substituted on the next pass. Fixed implementation must
-        // emit the value verbatim (with escaping) and never look at it again.
-        let sql = "SELECT * FROM t WHERE a = ?1 AND b = ?2";
-        let params = vec![
-            SqliteValue::Text("real-a".into()),
-            SqliteValue::Text("?1".into()), // <-- the trap
-        ];
-        let out = inline_params(sql, &params);
-        assert_eq!(out, "SELECT * FROM t WHERE a = 'real-a' AND b = '?1'");
+    fn public_writable_handle_retains_replay_guard() {
+        use fs2::FileExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("history.db");
+        let spool = HistorySpool::for_db(db_path.clone());
+        let db = HistoryDb::open(Some(db_path)).unwrap();
+        let competing = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(spool.root().join("replay.lock"))
+            .unwrap();
+        assert!(competing.try_lock_exclusive().is_err());
+        drop(db);
+        competing.try_lock_exclusive().unwrap();
     }
 
     #[test]
-    fn inline_params_preserves_placeholder_inside_string_literal() {
-        // A literal `?1` already inside a single-quoted string in the SQL
-        // template must NOT be substituted — it's part of a string constant,
-        // not a parameter marker. fsqlite would never bind it; neither
-        // should our inliner.
-        let sql = "SELECT '?1' AS lit, x FROM t WHERE x = ?1";
-        let params = vec![SqliteValue::Integer(7)];
-        let out = inline_params(sql, &params);
-        assert_eq!(out, "SELECT '?1' AS lit, x FROM t WHERE x = 7");
-    }
+    fn read_only_handle_keeps_a_consistent_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("history.db");
+        let initial = HistoryDb::open(Some(db_path.clone())).unwrap();
+        initial.log_command(&test_entry()).unwrap();
+        drop(initial);
 
-    #[test]
-    fn inline_params_handles_doubled_single_quote_escape_inside_string() {
-        // SQLite escapes single quotes inside a string by doubling: 'it''s'
-        // is "it's". The walk must stay in `in_string` state across the
-        // doubled quote and not exit until the real terminator.
-        let sql = "SELECT 'it''s ?1' AS lit, x FROM t WHERE x = ?1";
-        let params = vec![SqliteValue::Integer(99)];
-        let out = inline_params(sql, &params);
-        assert_eq!(out, "SELECT 'it''s ?1' AS lit, x FROM t WHERE x = 99");
-    }
-
-    #[test]
-    fn inline_params_two_digit_indexes_resolve_before_one_digit_prefix() {
-        // ?10 must be parsed as a full digit run, not as ?1 followed by 0.
-        let sql = "SELECT ?1, ?10";
-        let params = (1..=10)
-            .map(|n| SqliteValue::Integer(i64::from(n)))
-            .collect::<Vec<_>>();
-        let out = inline_params(sql, &params);
-        assert_eq!(out, "SELECT 1, 10");
-    }
-
-    #[test]
-    fn inline_params_escapes_single_quotes_in_string_values() {
-        let sql = "SELECT * FROM t WHERE c = ?1";
-        let params = vec![SqliteValue::Text("o'reilly".into())];
-        let out = inline_params(sql, &params);
-        assert_eq!(out, "SELECT * FROM t WHERE c = 'o''reilly'");
-    }
-
-    #[test]
-    fn inline_params_unknown_index_passes_through() {
-        // Out-of-range placeholder is left as-is so the SQL parser
-        // surfaces the error rather than silently producing wrong results.
-        let sql = "SELECT ?5";
-        let params = vec![SqliteValue::Integer(1)];
-        let out = inline_params(sql, &params);
-        assert_eq!(out, "SELECT ?5");
-    }
-
-    #[test]
-    fn inline_params_preserves_utf8_in_template() {
-        // A future caller might embed non-ASCII in a string literal or comment
-        // inside the SQL template (em-dash, accented char, emoji). The walker
-        // must traverse by `char`, not by byte, so multi-byte sequences
-        // round-trip intact.
-        let sql = "SELECT 'naïve façade — done' AS lit, x FROM t WHERE x = ?1";
-        let params = vec![SqliteValue::Integer(7)];
-        let out = inline_params(sql, &params);
-        assert_eq!(
-            out,
-            "SELECT 'naïve façade — done' AS lit, x FROM t WHERE x = 7"
-        );
+        let snapshot = HistoryDb::open_read_only(Some(db_path.clone())).unwrap();
+        assert_eq!(snapshot.count_commands().unwrap(), 1);
+        let writer = HistoryDb::open(Some(db_path)).unwrap();
+        writer.log_command(&test_entry()).unwrap();
+        assert_eq!(snapshot.count_commands().unwrap(), 1);
+        assert_eq!(writer.count_commands().unwrap(), 2);
     }
 }

@@ -14,6 +14,8 @@ use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use destructive_command_guard::history::{HistoryDb, HistorySpool};
+
 /// Semantic protocol tests must not accidentally become deadline tests when
 /// the host is busy or the full integration suite runs in parallel. Tests that
 /// exercise the production deadline pass their own explicit value instead.
@@ -2475,9 +2477,7 @@ fn codex_deny_writes_history_entry_on_normal_exit() {
         "Codex deny expected\n{outcome}"
     );
 
-    // Normal return runs Drop-based history flushing, so the DB exists with data.
-    // fsqlite/sqlite page size is 4096; a newly-created DB with schema + one row
-    // may be exactly 4096 bytes (one page).
+    // Durable publication and opportunistic replay complete before return.
     assert!(
         db_path.exists(),
         "history DB must exist after normal Codex deny shutdown\n{outcome}"
@@ -2610,17 +2610,78 @@ fn codex_rapid_fire_denies_all_persist_to_history() {
         );
     }
 
-    // All 5 entries should have been flushed by normal process shutdown.
-    assert!(
-        db_path.exists(),
-        "history DB must exist after 5 rapid-fire Codex denies"
-    );
-    let db_size = std::fs::metadata(&db_path).expect("stat history DB").len();
-    // With 5 entries, the DB should be at least one page (4096 bytes)
-    assert!(
-        db_size >= 4096,
-        "history DB with 5 entries must be >= 4096 bytes, got {db_size}"
-    );
+    let spool = HistorySpool::for_db(db_path.clone());
+    let report = spool.drain_all().unwrap();
+    assert_eq!(report.pending, 0);
+    assert_eq!(spool.quarantine_count().unwrap(), 0);
+    let db = HistoryDb::open(Some(db_path)).unwrap();
+    assert_eq!(db.count_commands().unwrap(), commands.len() as u64);
+    let health = db.check_health().unwrap();
+    assert!(health.integrity_ok);
+    assert!(health.fts_in_sync);
+}
+
+#[test]
+fn parallel_codex_hooks_to_one_spool_are_lossless() {
+    const PROCESS_COUNT: usize = 32;
+    let home = tempfile::tempdir().expect("tempdir");
+    let db_path = home.path().join("parallel-history.db");
+    let config_dir = home.path().join(".config/dcg");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        b"[history]\nenabled = true\n",
+    )
+    .unwrap();
+    let system_path = std::env::var("PATH").unwrap_or_default();
+
+    let mut children = Vec::with_capacity(PROCESS_COUNT);
+    for index in 0..PROCESS_COUNT {
+        let child_tmp = home.path().join(format!("tmp-{index}"));
+        std::fs::create_dir_all(&child_tmp).unwrap();
+        let payload = build_codex_payload(&format!("git reset --hard HEAD~{}", index + 1));
+        let child = Command::new(dcg_binary())
+            .env_clear()
+            .env("PATH", &system_path)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("TMPDIR", &child_tmp)
+            .env("TEMP", &child_tmp)
+            .env("TMP", &child_tmp)
+            .env("NO_COLOR", "1")
+            .env("DCG_HOOK_TIMEOUT_MS", SEMANTIC_TEST_TIMEOUT_MS)
+            .env("DCG_HISTORY_DB", &db_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn parallel hook");
+        children.push((child, payload));
+    }
+
+    for (child, payload) in &mut children {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(payload.as_bytes()).unwrap();
+    }
+    for (child, payload) in children {
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.code().unwrap_or(-1),
+            0,
+            "parallel hook failed for {payload}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let spool = HistorySpool::for_db(db_path.clone());
+    let report = spool.drain_all().unwrap();
+    assert_eq!(report.pending, 0);
+    assert_eq!(spool.quarantine_count().unwrap(), 0);
+    let db = HistoryDb::open(Some(db_path)).unwrap();
+    assert_eq!(db.count_commands().unwrap(), PROCESS_COUNT as u64);
+    let health = db.check_health().unwrap();
+    assert!(health.integrity_ok);
+    assert!(health.fts_in_sync);
 }
 
 #[test]

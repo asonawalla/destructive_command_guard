@@ -16,14 +16,16 @@ use common::db::TestDb;
 use common::fixtures;
 use common::logging::init_test_logging;
 use destructive_command_guard::config::{HistoryConfig, HistoryRedactionMode};
-use destructive_command_guard::history::{CommandEntry, HistoryDb, HistoryWriter, Outcome};
-use fsqlite_types::value::SqliteValue;
+use destructive_command_guard::history::{
+    CommandEntry, HistoryDb, HistorySpool, HistoryWriter, Outcome, SqliteValue,
+};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn sv_to_string(v: &SqliteValue) -> String {
     match v {
-        SqliteValue::Text(s) => s.to_string(),
+        SqliteValue::Text(s) => s.clone(),
         SqliteValue::Integer(i) => i.to_string(),
         SqliteValue::Float(f) => f.to_string(),
         SqliteValue::Null => String::new(),
@@ -42,7 +44,7 @@ fn sv_to_i64(v: &SqliteValue) -> i64 {
 
 fn sv_to_opt_string(v: &SqliteValue) -> Option<String> {
     match v {
-        SqliteValue::Text(s) => Some(s.to_string()),
+        SqliteValue::Text(s) => Some(s.clone()),
         SqliteValue::Null => None,
         SqliteValue::Integer(i) => Some(i.to_string()),
         _ => None,
@@ -348,7 +350,7 @@ fn test_command_hash_stored() {
     assert_eq!(stored_hash, expected_hash);
 }
 
-/// Test: Concurrent writes (basic thread safety)
+/// Test: Concurrent producers publish exactly once through one replay owner.
 #[test]
 fn test_concurrent_writes() {
     init_test_logging();
@@ -356,35 +358,42 @@ fn test_concurrent_writes() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let db_path = temp_dir.path().join("concurrent_test.db");
 
-    // fsqlite uses MVCC within a single connection; multi-connection file
-    // writes are not supported.  Test that a single connection can handle
-    // many interleaved writes from different "agent" contexts reliably.
-    let db = HistoryDb::open(Some(db_path.clone())).unwrap();
-
-    // Initial seed entry
-    db.log_command(&CommandEntry {
-        command: "init".to_string(),
-        ..Default::default()
-    })
-    .unwrap();
-
-    // Simulate 4 agent streams writing 25 commands each
-    for thread_id in 0..4u32 {
-        for i in 0..25u32 {
-            let entry = CommandEntry {
-                command: format!("thread_{thread_id}_cmd_{i}"),
-                agent_type: format!("thread_{thread_id}"),
-                ..Default::default()
-            };
-            db.log_command(&entry)
-                .unwrap_or_else(|e| panic!("log_command failed: {e:?}"));
+    let barrier = Arc::new(Barrier::new(4));
+    std::thread::scope(|scope| {
+        for thread_id in 0..4u32 {
+            let barrier = Arc::clone(&barrier);
+            let db_path = db_path.clone();
+            scope.spawn(move || {
+                let writer = HistoryWriter::new(
+                    Some(db_path),
+                    &HistoryConfig {
+                        enabled: true,
+                        redaction_mode: HistoryRedactionMode::None,
+                        ..HistoryConfig::default()
+                    },
+                );
+                barrier.wait();
+                for i in 0..25u32 {
+                    writer
+                        .log(CommandEntry {
+                            command: format!("thread_{thread_id}_cmd_{i}"),
+                            agent_type: format!("thread_{thread_id}"),
+                            ..CommandEntry::default()
+                        })
+                        .unwrap();
+                }
+            });
         }
-    }
+    });
 
+    let spool = HistorySpool::for_db(db_path.clone());
+    let report = spool.drain_all().unwrap();
+    assert_eq!(report.pending, 0);
+    assert_eq!(spool.quarantine_count().unwrap(), 0);
+    let db = HistoryDb::open(Some(db_path)).unwrap();
     let count = db.count_commands().unwrap();
-
-    // 1 init + 4 agents * 25 commands = 101
-    assert_eq!(count, 101, "All writes should succeed");
+    assert_eq!(count, 100, "all concurrent events should materialize once");
+    assert!(db.check_health().unwrap().fts_in_sync);
 }
 
 /// Test: VACUUM operation
@@ -426,14 +435,16 @@ fn test_history_writer_logs_allow() {
     };
     let writer = HistoryWriter::new(Some(db_path.clone()), &config);
 
-    writer.log(CommandEntry {
-        timestamp: Utc::now(),
-        agent_type: "claude_code".to_string(),
-        working_dir: "/tmp".to_string(),
-        command: "git status".to_string(),
-        outcome: Outcome::Allow,
-        ..Default::default()
-    });
+    writer
+        .log(CommandEntry {
+            timestamp: Utc::now(),
+            agent_type: "claude_code".to_string(),
+            working_dir: "/tmp".to_string(),
+            command: "git status".to_string(),
+            outcome: Outcome::Allow,
+            ..Default::default()
+        })
+        .unwrap();
     writer.flush_sync();
 
     let reader = HistoryDb::open(Some(db_path)).expect("open reader");
@@ -453,14 +464,16 @@ fn test_history_writer_respects_disabled() {
     };
     let writer = HistoryWriter::new(Some(db_path.clone()), &config);
 
-    writer.log(CommandEntry {
-        timestamp: Utc::now(),
-        agent_type: "claude_code".to_string(),
-        working_dir: "/tmp".to_string(),
-        command: "git status".to_string(),
-        outcome: Outcome::Allow,
-        ..Default::default()
-    });
+    writer
+        .log(CommandEntry {
+            timestamp: Utc::now(),
+            agent_type: "claude_code".to_string(),
+            working_dir: "/tmp".to_string(),
+            command: "git status".to_string(),
+            outcome: Outcome::Allow,
+            ..Default::default()
+        })
+        .unwrap();
     writer.flush_sync();
 
     let reader = HistoryDb::open(Some(db_path)).expect("open reader");
@@ -481,14 +494,16 @@ fn test_history_writer_full_redaction() {
     };
     let writer = HistoryWriter::new(Some(db_path.clone()), &config);
 
-    writer.log(CommandEntry {
-        timestamp: Utc::now(),
-        agent_type: "claude_code".to_string(),
-        working_dir: "/tmp".to_string(),
-        command: "curl -H 'Bearer secret'".to_string(),
-        outcome: Outcome::Allow,
-        ..Default::default()
-    });
+    writer
+        .log(CommandEntry {
+            timestamp: Utc::now(),
+            agent_type: "claude_code".to_string(),
+            working_dir: "/tmp".to_string(),
+            command: "curl -H 'Bearer secret'".to_string(),
+            outcome: Outcome::Allow,
+            ..Default::default()
+        })
+        .unwrap();
     writer.flush_sync();
 
     let reader = HistoryDb::open(Some(db_path)).expect("open reader");
@@ -514,16 +529,18 @@ fn test_history_writer_logs_deny_with_match_info() {
     };
     let writer = HistoryWriter::new(Some(db_path.clone()), &config);
 
-    writer.log(CommandEntry {
-        timestamp: Utc::now(),
-        agent_type: "claude_code".to_string(),
-        working_dir: "/tmp".to_string(),
-        command: "git reset --hard".to_string(),
-        outcome: Outcome::Deny,
-        pack_id: Some("core.git".to_string()),
-        pattern_name: Some("reset-hard".to_string()),
-        ..Default::default()
-    });
+    writer
+        .log(CommandEntry {
+            timestamp: Utc::now(),
+            agent_type: "claude_code".to_string(),
+            working_dir: "/tmp".to_string(),
+            command: "git reset --hard".to_string(),
+            outcome: Outcome::Deny,
+            pack_id: Some("core.git".to_string()),
+            pattern_name: Some("reset-hard".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
     writer.flush_sync();
 
     let reader = HistoryDb::open(Some(db_path)).expect("open reader");
@@ -557,14 +574,16 @@ fn test_history_writer_flushes_on_drop() {
 
     {
         let writer = HistoryWriter::new(Some(db_path.clone()), &config);
-        writer.log(CommandEntry {
-            timestamp: Utc::now(),
-            agent_type: "claude_code".to_string(),
-            working_dir: "/tmp".to_string(),
-            command: "git status".to_string(),
-            outcome: Outcome::Allow,
-            ..Default::default()
-        });
+        writer
+            .log(CommandEntry {
+                timestamp: Utc::now(),
+                agent_type: "claude_code".to_string(),
+                working_dir: "/tmp".to_string(),
+                command: "git status".to_string(),
+                outcome: Outcome::Allow,
+                ..Default::default()
+            })
+            .unwrap();
     }
 
     let reader = HistoryDb::open(Some(db_path)).expect("open reader");
@@ -572,7 +591,7 @@ fn test_history_writer_flushes_on_drop() {
 }
 
 #[test]
-fn test_history_writer_async_performance() {
+fn test_history_writer_durable_per_write() {
     init_test_logging();
 
     let temp_dir = TempDir::new().expect("temp dir");
@@ -585,27 +604,31 @@ fn test_history_writer_async_performance() {
     };
     let writer = HistoryWriter::new(Some(db_path.clone()), &config);
 
-    // Keep this test below the known io_uring instability threshold observed on
-    // constrained CI kernels while still exercising the async batching path.
-    let entry_count = 200;
+    // Each call includes a file fsync before it returns. Keep this bounded while
+    // proving that repeated durable publications remain usable in CI.
+    let entry_count = 32;
 
     let start = Instant::now();
     for i in 0..entry_count {
-        writer.log(CommandEntry {
-            timestamp: Utc::now(),
-            agent_type: "claude_code".to_string(),
-            working_dir: "/tmp".to_string(),
-            command: format!("command_{i}"),
-            outcome: Outcome::Allow,
-            ..Default::default()
-        });
+        let receipt = writer
+            .log(CommandEntry {
+                timestamp: Utc::now(),
+                agent_type: "claude_code".to_string(),
+                working_dir: "/tmp".to_string(),
+                command: format!("command_{i}"),
+                outcome: Outcome::Allow,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(receipt.event_id.len(), 32);
     }
     let elapsed = start.elapsed();
 
-    // Keep this generous to avoid CI variance while ensuring async path is fast.
+    // This is a regression budget, not an async-throughput claim: durable fsync
+    // is intentionally on the hook path.
     assert!(
-        elapsed < Duration::from_secs(2),
-        "Logging too slow: {elapsed:?}"
+        elapsed < Duration::from_secs(10),
+        "durable history publication unexpectedly slow: {elapsed:?}"
     );
 
     writer.flush_sync();
