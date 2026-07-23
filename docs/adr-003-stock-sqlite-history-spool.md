@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-07-22
-- Distribution: `blueprint-audiences/destructive_command_guard`
+- Distribution: `asonawalla/destructive_command_guard`
 - Implementation commit: `8d5b603da500988b5bc95264db36342f867fbc3b`
 
 ## Context

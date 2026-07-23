@@ -20,7 +20,7 @@ Repository: <https://github.com/Dicklesworthstone/destructive_command_guard>
   canonical rows, identifiers, and foreign-key relationships, preserves a raw
   pre-migration database backup, and rebuilds derived FTS state with stock
   SQLite.
-- Identify builds as `blueprint-audiences/destructive_command_guard`. Upstream
+- Identify builds as `asonawalla/destructive_command_guard`. Upstream
   release checks remain enabled, while the upstream-installing `dcg update`
   path refuses to replace the fork unless the operator explicitly passes
   `--allow-upstream`. Updater-managed rollback is also disabled because its

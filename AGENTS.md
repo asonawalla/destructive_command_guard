@@ -4,7 +4,7 @@
 
 ## MAINTAINED FORK OVERRIDE
 
-This branch belongs to `blueprint-audiences/destructive_command_guard`, with
+This branch belongs to `asonawalla/destructive_command_guard`, with
 `Dicklesworthstone/destructive_command_guard` configured as the read-only
 upstream source. The fork-specific rules in this section supersede generic
 branch, release, and remote synchronization instructions below on every branch

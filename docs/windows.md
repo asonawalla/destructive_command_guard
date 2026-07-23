@@ -20,7 +20,7 @@ $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion -lt [version]'7.4') { throw 'PowerShell 7.4+ is required' }
 $PSNativeCommandUseErrorActionPreference = $false
 $ApprovedSha = 'APPROVED_FULL_COMMIT_SHA'
-git clone https://github.com/blueprint-audiences/destructive_command_guard.git
+git clone https://github.com/asonawalla/destructive_command_guard.git
 if ($LASTEXITCODE -ne 0) { throw 'git clone failed' }
 Set-Location destructive_command_guard
 git fetch origin fix/vanilla-sqlite-history-spool
@@ -59,9 +59,9 @@ $PSNativeCommandUseErrorActionPreference = $false
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $LiveDir = Join-Path $env:USERPROFILE '.local\bin'
 $Live = Join-Path $LiveDir 'dcg.exe'
-$Candidate = Join-Path $LiveDir "dcg.blueprint-candidate-$ApprovedSha.exe"
+$Candidate = Join-Path $LiveDir "dcg.asonawalla-candidate-$ApprovedSha.exe"
 $BackupDir = Join-Path $env:LOCALAPPDATA 'dcg-fork\backups'
-$Backup = Join-Path $BackupDir "dcg-before-blueprint-$Stamp.exe"
+$Backup = Join-Path $BackupDir "dcg-before-asonawalla-$Stamp.exe"
 if ((Test-Path $Candidate) -or (Test-Path $Backup)) { throw 'staging path exists' }
 New-Item -ItemType Directory -Force -Path $LiveDir, $BackupDir | Out-Null
 Copy-Item .\target\release\dcg.exe $Candidate
@@ -130,12 +130,12 @@ function Invoke-ForkSmoke([string]$Binary) {
 
     $VersionText = (& $Binary --version 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0 -or
-        $VersionText -notmatch 'Distribution: blueprint-audiences/destructive_command_guard') {
-      throw 'candidate does not identify the Blueprint fork distribution'
+        $VersionText -notmatch 'Distribution: asonawalla/destructive_command_guard') {
+      throw 'candidate does not identify the Asonawalla fork distribution'
     }
     $UpdateText = (& $Binary update --version not-a-semver --force 2>&1 | Out-String)
     if ($LASTEXITCODE -eq 0 -or
-        $UpdateText -notmatch 'blueprint-audiences/destructive_command_guard' -or
+        $UpdateText -notmatch 'asonawalla/destructive_command_guard' -or
         $UpdateText -notmatch 'pinned upstream installer' -or
         $UpdateText -match '(?i)download|installing') {
       throw 'candidate updater guard did not fail closed before download work'
@@ -280,7 +280,7 @@ $ForkEntry = [ordered]@{
 $Config.hooks.PreToolUse = @($ForkEntry) + @($Retained)
 $Json = $Config | ConvertTo-Json -Depth 100
 $HooksTemp = Join-Path (Split-Path $HooksPath) `
-  ('.hooks.json.blueprint-' + [guid]::NewGuid() + '.tmp')
+  ('.hooks.json.asonawalla-' + [guid]::NewGuid() + '.tmp')
 if (Test-Path $HooksTemp) { throw 'temporary hook path already exists' }
 [System.IO.File]::WriteAllText(
   $HooksTemp,
@@ -311,7 +311,7 @@ if ($AllDcgCommands.Count -ne 1 -or $ExactMatches.Count -ne 1) {
 }
 if ($HooksExisted) {
   $HookStamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
-  $HooksBackup = "$HooksPath.before-blueprint-$HookStamp"
+  $HooksBackup = "$HooksPath.before-asonawalla-$HookStamp"
   if (Test-Path $HooksBackup) { throw 'hook backup path already exists' }
   Copy-Item $HooksPath $HooksBackup
   if ((Get-FileHash $HooksPath).Hash -ne (Get-FileHash $HooksBackup).Hash) {

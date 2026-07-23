@@ -15,7 +15,7 @@ A high-performance hook for AI coding agents that blocks destructive commands be
 
 > [!IMPORTANT]
 > This branch is the maintained
-> [`blueprint-audiences/destructive_command_guard`](https://github.com/blueprint-audiences/destructive_command_guard)
+> [`asonawalla/destructive_command_guard`](https://github.com/asonawalla/destructive_command_guard)
 > distribution. It replaces FrankenSQLite history writes with bundled stock
 > SQLite plus a durable per-event spool. Upstream installers and a normal
 > `dcg update` are not the install path for this build. Read the
@@ -31,7 +31,7 @@ A high-performance hook for AI coding agents that blocks destructive commands be
 <p><strong>Build this fork from a reviewed commit; no fork release artifacts are currently published.</strong></p>
 
 ```bash
-git clone https://github.com/blueprint-audiences/destructive_command_guard.git
+git clone https://github.com/asonawalla/destructive_command_guard.git
 cd destructive_command_guard
 git fetch origin fix/vanilla-sqlite-history-spool
 git checkout --detach <APPROVED_FULL_COMMIT_SHA>
@@ -41,7 +41,7 @@ cargo build --locked --release
 ./target/release/dcg --version
 ```
 
-<p><em>Confirm that stderr identifies <code>blueprint-audiences/destructive_command_guard</code>, then follow the <a href="docs/fork-maintenance.md#build-and-install-the-fork">atomic install procedure</a>. The upstream Unix and PowerShell installers install the upstream distribution, not this fork.</em></p>
+<p><em>Confirm that stderr identifies <code>asonawalla/destructive_command_guard</code>, then follow the <a href="docs/fork-maintenance.md#build-and-install-the-fork">atomic install procedure</a>. The upstream Unix and PowerShell installers install the upstream distribution, not this fork.</em></p>
 </div>
 
 ---
@@ -846,7 +846,7 @@ repository's known-good `nightly-2026-06-06` pin; the included
 rustup toolchain install nightly-2026-06-06
 
 # Build the maintained history branch from a reviewed commit
-git clone https://github.com/blueprint-audiences/destructive_command_guard.git
+git clone https://github.com/asonawalla/destructive_command_guard.git
 cd destructive_command_guard
 git fetch origin fix/vanilla-sqlite-history-spool
 git checkout --detach <APPROVED_FULL_COMMIT_SHA>
@@ -858,7 +858,7 @@ cargo +nightly-2026-06-06 build --locked --release
 ### Manual build
 
 ```bash
-git clone https://github.com/blueprint-audiences/destructive_command_guard
+git clone https://github.com/asonawalla/destructive_command_guard
 cd destructive_command_guard
 git fetch origin fix/vanilla-sqlite-history-spool
 git checkout --detach <APPROVED_FULL_COMMIT_SHA>
@@ -1587,7 +1587,7 @@ jobs:
           DCG_FORK_SHA: <APPROVED_FULL_COMMIT_SHA>
         run: |
           rustup toolchain install nightly-2026-06-06 --profile minimal
-          git clone --no-checkout https://github.com/blueprint-audiences/destructive_command_guard.git "$RUNNER_TEMP/dcg-fork"
+          git clone --no-checkout https://github.com/asonawalla/destructive_command_guard.git "$RUNNER_TEMP/dcg-fork"
           git -C "$RUNNER_TEMP/dcg-fork" checkout --detach "$DCG_FORK_SHA"
           test "$(git -C "$RUNNER_TEMP/dcg-fork" rev-parse HEAD)" = "$DCG_FORK_SHA"
           test -z "$(git -C "$RUNNER_TEMP/dcg-fork" status --porcelain)"
@@ -1612,7 +1612,7 @@ scan:
     DCG_FORK_SHA: <APPROVED_FULL_COMMIT_SHA>
   script:
     - rustup toolchain install nightly-2026-06-06 --profile minimal
-    - git clone --no-checkout https://github.com/blueprint-audiences/destructive_command_guard.git /tmp/dcg-fork
+    - git clone --no-checkout https://github.com/asonawalla/destructive_command_guard.git /tmp/dcg-fork
     - git -C /tmp/dcg-fork checkout --detach "$DCG_FORK_SHA"
     - test "$(git -C /tmp/dcg-fork rev-parse HEAD)" = "$DCG_FORK_SHA"
     - test -z "$(git -C /tmp/dcg-fork status --porcelain)"

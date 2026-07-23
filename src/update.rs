@@ -26,7 +26,7 @@ const REPO_NAME: &str = "destructive_command_guard";
 /// This deliberately differs from [`UPSTREAM_DISTRIBUTION_ID`]. The updater
 /// uses that distinction to prevent an upstream installer from silently
 /// replacing the fork's history implementation.
-pub const DISTRIBUTION_ID: &str = "blueprint-audiences/destructive_command_guard";
+pub const DISTRIBUTION_ID: &str = "asonawalla/destructive_command_guard";
 
 /// Canonical identity of the upstream distribution queried for release notices.
 pub const UPSTREAM_DISTRIBUTION_ID: &str = "Dicklesworthstone/destructive_command_guard";
@@ -1282,7 +1282,7 @@ mod tests {
         assert!(cache_matches_running_version("1.2.3", "1.2.3"));
         assert!(!cache_matches_running_version(
             "0.6.7",
-            "0.6.9-blueprint.spool.1"
+            "0.6.9-asonawalla.spool.1"
         ));
     }
 
@@ -1290,7 +1290,7 @@ mod tests {
     fn fork_prerelease_suffix_does_not_make_its_upstream_base_look_newer() {
         assert!(
             semver::Version::parse("0.6.9").unwrap()
-                > semver::Version::parse("0.6.9-blueprint.spool.1").unwrap(),
+                > semver::Version::parse("0.6.9-asonawalla.spool.1").unwrap(),
             "this is the SemVer trap the fork comparison must avoid"
         );
         assert_eq!(upstream_comparison_version(), "0.6.9");

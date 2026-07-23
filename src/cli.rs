@@ -15557,12 +15557,12 @@ mod tests {
     #[test]
     fn test_custom_distribution_requires_explicit_upstream_update_consent() {
         let err = ensure_upstream_update_allowed_for_distribution(
-            "blueprint-audiences/destructive_command_guard",
+            "asonawalla/destructive_command_guard",
             false,
         )
         .expect_err("custom distributions must not be replaced implicitly");
 
-        assert!(err.contains("blueprint-audiences/destructive_command_guard"));
+        assert!(err.contains("asonawalla/destructive_command_guard"));
         assert!(err.contains(crate::update::custom_decommission_guidance()));
         assert!(err.contains("docs/fork-maintenance.md"));
     }
@@ -15571,7 +15571,7 @@ mod tests {
     fn test_custom_distribution_accepts_explicit_upstream_update_consent() {
         assert!(
             ensure_upstream_update_allowed_for_distribution(
-                "blueprint-audiences/destructive_command_guard",
+                "asonawalla/destructive_command_guard",
                 true,
             )
             .is_ok()
@@ -15592,7 +15592,7 @@ mod tests {
     #[test]
     fn test_custom_distribution_disables_unauthenticated_updater_rollback() {
         let error = ensure_updater_rollback_allowed_for_distribution(
-            "blueprint-audiences/destructive_command_guard",
+            "asonawalla/destructive_command_guard",
         )
         .expect_err("custom rollback metadata has no provenance");
         assert!(error.contains("checksum"));
@@ -15610,7 +15610,7 @@ mod tests {
     fn test_custom_windows_decommission_fails_closed_until_process_exits() {
         let error = ensure_custom_windows_decommission_supported(
             true,
-            "blueprint-audiences/destructive_command_guard",
+            "asonawalla/destructive_command_guard",
             true,
         )
         .expect_err("a running Windows executable cannot be overwritten in place");
@@ -15620,7 +15620,7 @@ mod tests {
         assert!(
             ensure_custom_windows_decommission_supported(
                 false,
-                "blueprint-audiences/destructive_command_guard",
+                "asonawalla/destructive_command_guard",
                 true
             )
             .is_ok()

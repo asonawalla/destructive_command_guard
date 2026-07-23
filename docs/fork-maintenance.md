@@ -1,7 +1,7 @@
-# Maintaining the Blueprint dcg fork
+# Maintaining the Asonawalla dcg fork
 
 This is the operator runbook for the custom distribution at
-`blueprint-audiences/destructive_command_guard`. Read
+`asonawalla/destructive_command_guard`. Read
 [ADR 003](adr-003-stock-sqlite-history-spool.md) first for the design and data
 compatibility contract.
 
@@ -11,13 +11,13 @@ The maintained branch is `fix/vanilla-sqlite-history-spool`. A valid fork build
 has all of these markers:
 
 - `Cargo.toml` contains `[package.metadata.dcg-distribution]` with
-  `id = "blueprint-audiences/destructive_command_guard"`.
+  `id = "asonawalla/destructive_command_guard"`.
 - Its `upstream-base-version` and `src/update.rs::UPSTREAM_BASE_VERSION` both
   name the reviewed upstream release on which the fork is based.
 - `Cargo.toml` uses `rusqlite` with `features = ["backup", "bundled"]` and has
   no `fsqlite` dependency.
 - `dcg --version` prints the machine-readable package version on stdout and a
-  human-readable `Distribution: blueprint-audiences/destructive_command_guard`
+  human-readable `Distribution: asonawalla/destructive_command_guard`
   line on stderr.
 - A mutating `dcg update` refuses before network or installer work. Upstream
   checks such as `dcg update --check` remain available.
@@ -59,7 +59,7 @@ smoke_pending="$smoke_root/pending-exceptions.jsonl"
 smoke_allow_once="$smoke_root/allow-once.jsonl"
 source_sha="$(git rev-parse HEAD)"
 live="$HOME/.local/bin/dcg"
-candidate="$HOME/.local/bin/dcg.blueprint-candidate-$source_sha"
+candidate="$HOME/.local/bin/dcg.asonawalla-candidate-$source_sha"
 candidate_checksum="$candidate.sha256"
 test ! -e "$candidate"
 test ! -e "$candidate_checksum"
@@ -123,7 +123,7 @@ if run_smoke_dcg update --version not-a-semver --force \
   echo "fork updater guard unexpectedly allowed replacement" >&2
   exit 1
 fi
-grep -F 'blueprint-audiences/destructive_command_guard' "$smoke_root/update.stderr"
+grep -F 'asonawalla/destructive_command_guard' "$smoke_root/update.stderr"
 grep -F -- '--allow-upstream' "$smoke_root/update.stderr"
 if grep -Eiq 'download|installing' "$smoke_root/update.stdout" "$smoke_root/update.stderr"; then
   echo "fork updater guard ran after download/install work began" >&2
@@ -146,9 +146,9 @@ set -euo pipefail
 source_sha="$(git rev-parse HEAD)"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 live="$HOME/.local/bin/dcg"
-candidate="$HOME/.local/bin/dcg.blueprint-candidate-$source_sha"
+candidate="$HOME/.local/bin/dcg.asonawalla-candidate-$source_sha"
 candidate_checksum="$candidate.sha256"
-backup="$HOME/.local/share/dcg-fork/backups/dcg-before-blueprint-$stamp"
+backup="$HOME/.local/share/dcg-fork/backups/dcg-before-asonawalla-$stamp"
 receipt="$HOME/.local/share/dcg-fork/installations/dcg-$source_sha-$stamp.sha256"
 test -x "$candidate"
 test -f "$candidate_checksum"
@@ -308,7 +308,7 @@ new quarantine. This observed delta is the final proof that
 The remote layout should be:
 
 ```text
-origin    git@github.com:blueprint-audiences/destructive_command_guard.git
+origin    git@github.com:asonawalla/destructive_command_guard.git
 upstream  https://github.com/Dicklesworthstone/destructive_command_guard.git
 ```
 
@@ -368,10 +368,10 @@ git diff --quiet
 git diff --cached --stat "$fork_tip_before"
 git diff --cached "$fork_tip_before" -- Cargo.toml Cargo.lock src/history src/update.rs src/cli.rs \
   .github/workflows .github/actions install.sh install.ps1 scripts
-grep -Eq "^version = \"$version-blueprint\\.spool\\.[0-9]+\"$" Cargo.toml
+grep -Eq "^version = \"$version-asonawalla\\.spool\\.[0-9]+\"$" Cargo.toml
 grep -F "upstream-base-version = \"$version\"" Cargo.toml
 grep -F "UPSTREAM_BASE_VERSION: &str = \"$version\"" src/update.rs
-rg -n 'dcg-distribution|blueprint-audiences/destructive_command_guard' Cargo.toml src
+rg -n 'dcg-distribution|asonawalla/destructive_command_guard' Cargo.toml src
 rg -n 'upstream-base-version|UPSTREAM_BASE_VERSION' Cargo.toml src/update.rs
 rg -n 'rusqlite|fsqlite' Cargo.toml Cargo.lock
 rg -n 'allow-upstream' src tests README.md docs
@@ -405,7 +405,7 @@ test "$(git branch --show-current)" = "integrate/upstream-$version"
 test "$(git rev-parse MERGE_HEAD)" = "$(git rev-parse "$selected_ref^{commit}")"
 git diff --quiet
 test -z "$(git ls-files --others --exclude-standard)"
-git commit -m "Merge upstream $selected_tag into Blueprint dcg fork"
+git commit -m "Merge upstream $selected_tag into Asonawalla dcg fork"
 test -z "$(git status --porcelain)"
 git merge-base --is-ancestor "$selected_ref" HEAD
 ```

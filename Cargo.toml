@@ -1,6 +1,6 @@
 [package]
 name = "destructive_command_guard"
-version = "0.6.9-blueprint.spool.1"
+version = "0.6.9-asonawalla.spool.1"
 edition = "2024"
 resolver = "2"
 authors = [
@@ -29,7 +29,7 @@ exclude = [
 ]
 
 [package.metadata.dcg-distribution]
-id = "blueprint-audiences/destructive_command_guard"
+id = "asonawalla/destructive_command_guard"
 upstream = "Dicklesworthstone/destructive_command_guard"
 upstream-base-version = "0.6.9"
 purpose = "Bundled stock SQLite history with durable per-event spooling"

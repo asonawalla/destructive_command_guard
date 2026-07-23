@@ -883,7 +883,7 @@ fn test_fork_update_requires_explicit_upstream_consent_before_network_io() {
 
     assert!(!output.status.success());
     assert!(
-        stderr.contains("blueprint-audiences/destructive_command_guard"),
+        stderr.contains("asonawalla/destructive_command_guard"),
         "stderr: {stderr}"
     );
     #[cfg(not(windows))]
@@ -913,7 +913,7 @@ fn test_fork_disables_unauthenticated_updater_rollback() {
 
     assert!(!output.status.success());
     assert!(
-        stderr.contains("blueprint-audiences/destructive_command_guard"),
+        stderr.contains("asonawalla/destructive_command_guard"),
         "stderr: {stderr}"
     );
     assert!(stderr.contains("checksum"), "stderr: {stderr}");
