@@ -1372,6 +1372,10 @@ pub struct UpdateCommand {
     #[arg(long, conflicts_with_all = ["check"])]
     pub force: bool,
 
+    /// Intentionally replace this custom distribution with an upstream release
+    #[arg(long, conflicts_with_all = ["check", "rollback", "list_versions"])]
+    pub allow_upstream: bool,
+
     /// Install specific version (default: latest)
     #[arg(long)]
     pub version: Option<String>,
@@ -2026,10 +2030,20 @@ fn maybe_show_update_notice(cli: &Cli, config: &Config, verbosity: Verbosity) {
     if stderr_is_tty {
         if let Some(cached) = crate::update::read_cached_check() {
             if cached.update_available {
-                eprintln!(
-                    "! A new version of dcg is available: {} -> {}\n  Run `dcg update` to upgrade",
-                    cached.current_version, cached.latest_version
-                );
+                if crate::update::is_custom_distribution() {
+                    eprintln!(
+                        "! A new upstream dcg version is available: {} -> {}\n  Integrate and rebuild {}. {}",
+                        cached.current_version,
+                        cached.latest_version,
+                        crate::update::DISTRIBUTION_ID,
+                        crate::update::custom_decommission_guidance()
+                    );
+                } else {
+                    eprintln!(
+                        "! A new version of dcg is available: {} -> {}\n  Run `dcg update` to upgrade",
+                        cached.current_version, cached.latest_version
+                    );
+                }
             }
         }
     }
@@ -11155,6 +11169,7 @@ fn self_update(update: UpdateCommand) -> Result<(), Box<dyn std::error::Error>> 
 
     // Handle --rollback flag: restore a previous version
     if let Some(ref version) = update.rollback {
+        ensure_updater_rollback_allowed_for_distribution(crate::update::DISTRIBUTION_ID)?;
         return handle_rollback(version.as_deref());
     }
 
@@ -11163,11 +11178,60 @@ fn self_update(update: UpdateCommand) -> Result<(), Box<dyn std::error::Error>> 
         return handle_version_check(update.refresh, update.format);
     }
 
+    ensure_upstream_update_allowed_for_distribution(
+        crate::update::DISTRIBUTION_ID,
+        update.allow_upstream,
+    )?;
+
+    ensure_custom_windows_decommission_supported(
+        cfg!(windows),
+        crate::update::DISTRIBUTION_ID,
+        update.allow_upstream,
+    )?;
+
     if cfg!(windows) {
         return self_update_windows(update);
     }
 
     self_update_unix(update)
+}
+
+fn ensure_updater_rollback_allowed_for_distribution(distribution_id: &str) -> Result<(), String> {
+    if distribution_id == crate::update::UPSTREAM_DISTRIBUTION_ID {
+        return Ok(());
+    }
+
+    Err(format!(
+        "dcg update --rollback refused for custom distribution '{distribution_id}': updater backups do not authenticate distribution identity or checksum. Verify and install a retained fork binary using docs/fork-maintenance.md."
+    ))
+}
+
+fn ensure_custom_windows_decommission_supported(
+    is_windows: bool,
+    distribution_id: &str,
+    allow_upstream: bool,
+) -> Result<(), String> {
+    if !is_windows || distribution_id == crate::update::UPSTREAM_DISTRIBUTION_ID || !allow_upstream
+    {
+        return Ok(());
+    }
+
+    Err("dcg update --allow-upstream is not supported from a running custom Windows executable. Quiesce hook writers, snapshot history, close dcg.exe, then run the pinned upstream installer directly to decommission the fork as documented in docs/fork-maintenance.md.".to_string())
+}
+
+fn ensure_upstream_update_allowed_for_distribution(
+    distribution_id: &str,
+    allow_upstream: bool,
+) -> Result<(), String> {
+    if distribution_id == crate::update::UPSTREAM_DISTRIBUTION_ID || allow_upstream {
+        return Ok(());
+    }
+
+    Err(format!(
+        "dcg update refused: this is the custom distribution '{distribution_id}'. The updater installs from '{}' and would replace its custom history implementation. Integrate and rebuild the fork as documented in docs/fork-maintenance.md. {}",
+        crate::update::UPSTREAM_DISTRIBUTION_ID,
+        crate::update::custom_decommission_guidance()
+    ))
 }
 
 /// Handle --list-versions flag: display available backup versions.
@@ -11409,6 +11473,70 @@ fn download_verified_installer(
     Ok((temp_dir, script_path))
 }
 
+fn unix_update_installer_args(
+    update: &UpdateCommand,
+    normalized_tag: &str,
+) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        std::ffi::OsString::from("--version"),
+        std::ffi::OsString::from(normalized_tag),
+    ];
+
+    if update.system {
+        args.push(std::ffi::OsString::from("--system"));
+    }
+    if update.easy_mode {
+        args.push(std::ffi::OsString::from("--easy-mode"));
+    }
+    if let Some(dest) = &update.dest {
+        args.push(std::ffi::OsString::from("--dest"));
+        args.push(dest.as_os_str().to_owned());
+    }
+    if update.from_source {
+        args.push(std::ffi::OsString::from("--from-source"));
+    }
+    if update.verify {
+        args.push(std::ffi::OsString::from("--verify"));
+    }
+    if update.quiet {
+        args.push(std::ffi::OsString::from("--quiet"));
+    }
+    if update.no_gum {
+        args.push(std::ffi::OsString::from("--no-gum"));
+    }
+    if update.force {
+        args.push(std::ffi::OsString::from("--force"));
+    }
+    if update.no_configure {
+        args.push(std::ffi::OsString::from("--no-configure"));
+    }
+
+    args
+}
+
+fn windows_update_installer_args(
+    update: &UpdateCommand,
+    normalized_tag: &str,
+) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        std::ffi::OsString::from("-Version"),
+        std::ffi::OsString::from(normalized_tag),
+    ];
+
+    if let Some(dest) = &update.dest {
+        args.push(std::ffi::OsString::from("-Dest"));
+        args.push(dest.as_os_str().to_owned());
+    }
+    if update.easy_mode {
+        args.push(std::ffi::OsString::from("-EasyMode"));
+    }
+    if update.verify {
+        args.push(std::ffi::OsString::from("-Verify"));
+    }
+
+    args
+}
+
 fn self_update_unix(update: UpdateCommand) -> Result<(), Box<dyn std::error::Error>> {
     // Tag-pin the installer URL so the install.sh that runs is from the
     // requested version, or from the latest release for the default update path
@@ -11432,40 +11560,7 @@ fn self_update_unix(update: UpdateCommand) -> Result<(), Box<dyn std::error::Err
 
     eprintln!("dcg update: downloading and verifying install.sh from {normalized_tag}.");
 
-    let mut args: Vec<String> = Vec::new();
-
-    if requested_version.is_some() {
-        args.push("--version".to_string());
-        args.push(normalized_tag.clone());
-    }
-    if update.system {
-        args.push("--system".to_string());
-    }
-    if update.easy_mode {
-        args.push("--easy-mode".to_string());
-    }
-    if let Some(dest) = update.dest {
-        args.push("--dest".to_string());
-        args.push(dest.to_string_lossy().into_owned());
-    }
-    if update.from_source {
-        args.push("--from-source".to_string());
-    }
-    if update.verify {
-        args.push("--verify".to_string());
-    }
-    if update.quiet {
-        args.push("--quiet".to_string());
-    }
-    if update.no_gum {
-        args.push("--no-gum".to_string());
-    }
-    if update.force {
-        args.push("--force".to_string());
-    }
-    if update.no_configure {
-        args.push("--no-configure".to_string());
-    }
+    let args = unix_update_installer_args(&update, &normalized_tag);
 
     let (_temp_dir, script_path) =
         download_verified_installer(&script_url, &sha_url, "install.sh")?;
@@ -11508,22 +11603,7 @@ fn self_update_windows(update: UpdateCommand) -> Result<(), Box<dyn std::error::
 
     eprintln!("dcg update: downloading and verifying install.ps1 from {normalized_tag}.");
 
-    let mut args: Vec<String> = Vec::new();
-
-    if requested_version.is_some() {
-        args.push("-Version".to_string());
-        args.push(normalized_tag.clone());
-    }
-    if let Some(dest) = update.dest {
-        args.push("-Dest".to_string());
-        args.push(dest.to_string_lossy().into_owned());
-    }
-    if update.easy_mode {
-        args.push("-EasyMode".to_string());
-    }
-    if update.verify {
-        args.push("-Verify".to_string());
-    }
+    let args = windows_update_installer_args(&update, &normalized_tag);
 
     let (_temp_dir, script_path) =
         download_verified_installer(&script_url, &sha_url, "install.ps1")?;
@@ -15403,6 +15483,148 @@ mod tests {
         } else {
             unreachable!("Expected Update command");
         }
+    }
+
+    #[test]
+    fn test_cli_parse_update_allow_upstream() {
+        let cli = Cli::parse_from(["dcg", "update", "--allow-upstream"]);
+        if let Some(Command::Update(update)) = cli.command {
+            assert!(update.allow_upstream);
+        } else {
+            unreachable!("Expected Update command");
+        }
+    }
+
+    #[test]
+    fn test_allow_upstream_conflicts_with_read_only_update_modes() {
+        for args in [
+            vec!["dcg", "update", "--check", "--allow-upstream"],
+            vec!["dcg", "update", "--rollback", "--allow-upstream"],
+            vec!["dcg", "update", "--list-versions", "--allow-upstream"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+
+    #[test]
+    fn test_installer_args_pin_tag_and_consume_allow_upstream() {
+        let cli = Cli::parse_from([
+            "dcg",
+            "update",
+            "--allow-upstream",
+            "--from-source",
+            "--dest",
+            "destination with spaces",
+        ]);
+        let Some(Command::Update(update)) = cli.command else {
+            unreachable!("Expected Update command");
+        };
+
+        let unix_args = unix_update_installer_args(&update, "v1.2.3");
+        assert_eq!(unix_args[0], "--version");
+        assert_eq!(unix_args[1], "v1.2.3");
+        assert!(unix_args.iter().any(|arg| arg == "--from-source"));
+        assert!(unix_args.iter().any(|arg| arg == "destination with spaces"));
+        assert!(!unix_args.iter().any(|arg| arg == "--allow-upstream"));
+
+        let windows_args = windows_update_installer_args(&update, "v1.2.3");
+        assert_eq!(windows_args[0], "-Version");
+        assert_eq!(windows_args[1], "v1.2.3");
+        assert!(
+            windows_args
+                .iter()
+                .any(|arg| arg == "destination with spaces")
+        );
+        assert!(!windows_args.iter().any(|arg| arg == "--allow-upstream"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_installer_args_preserve_non_utf8_destination() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let cli = Cli::parse_from(["dcg", "update", "--allow-upstream"]);
+        let Some(Command::Update(mut update)) = cli.command else {
+            unreachable!("Expected Update command");
+        };
+        let destination = std::ffi::OsString::from_vec(vec![b'd', b'c', b'g', 0xff]);
+        update.dest = Some(std::path::PathBuf::from(destination.clone()));
+
+        let args = unix_update_installer_args(&update, "v1.2.3");
+        assert!(args.contains(&destination));
+    }
+
+    #[test]
+    fn test_custom_distribution_requires_explicit_upstream_update_consent() {
+        let err = ensure_upstream_update_allowed_for_distribution(
+            "blueprint-audiences/destructive_command_guard",
+            false,
+        )
+        .expect_err("custom distributions must not be replaced implicitly");
+
+        assert!(err.contains("blueprint-audiences/destructive_command_guard"));
+        assert!(err.contains(crate::update::custom_decommission_guidance()));
+        assert!(err.contains("docs/fork-maintenance.md"));
+    }
+
+    #[test]
+    fn test_custom_distribution_accepts_explicit_upstream_update_consent() {
+        assert!(
+            ensure_upstream_update_allowed_for_distribution(
+                "blueprint-audiences/destructive_command_guard",
+                true,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_upstream_distribution_does_not_require_fork_consent() {
+        assert!(
+            ensure_upstream_update_allowed_for_distribution(
+                crate::update::UPSTREAM_DISTRIBUTION_ID,
+                false,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_custom_distribution_disables_unauthenticated_updater_rollback() {
+        let error = ensure_updater_rollback_allowed_for_distribution(
+            "blueprint-audiences/destructive_command_guard",
+        )
+        .expect_err("custom rollback metadata has no provenance");
+        assert!(error.contains("checksum"));
+        assert!(error.contains("docs/fork-maintenance.md"));
+
+        assert!(
+            ensure_updater_rollback_allowed_for_distribution(
+                crate::update::UPSTREAM_DISTRIBUTION_ID
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_custom_windows_decommission_fails_closed_until_process_exits() {
+        let error = ensure_custom_windows_decommission_supported(
+            true,
+            "blueprint-audiences/destructive_command_guard",
+            true,
+        )
+        .expect_err("a running Windows executable cannot be overwritten in place");
+        assert!(error.contains("running custom Windows executable"));
+        assert!(error.contains("pinned upstream installer"));
+
+        assert!(
+            ensure_custom_windows_decommission_supported(
+                false,
+                "blueprint-audiences/destructive_command_guard",
+                true
+            )
+            .is_ok()
+        );
     }
 
     #[test]

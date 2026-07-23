@@ -1416,6 +1416,8 @@ fn claude_allow_once_round_trip() {
     // Step 1: Get a Claude deny with allow-once code
     let home = tempfile::tempdir().expect("tempdir");
     let home_path = home.path().to_path_buf();
+    let pending_path = home_path.join(".config/dcg/pending_exceptions.jsonl");
+    let allow_once_path = home_path.join(".config/dcg/allow_once.jsonl");
     let system_path = std::env::var("PATH").unwrap_or_default();
 
     let deny_payload = build_claude_payload("git reset --hard HEAD~1");
@@ -1428,6 +1430,8 @@ fn claude_allow_once_round_trip() {
         .env("TEMP", home_path.join("tmp"))
         .env("TMP", home_path.join("tmp"))
         .env("NO_COLOR", "1")
+        .env("DCG_PENDING_EXCEPTIONS_PATH", &pending_path)
+        .env("DCG_ALLOW_ONCE_PATH", &allow_once_path)
         .env("DCG_HOOK_TIMEOUT_MS", SEMANTIC_TEST_TIMEOUT_MS)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1473,6 +1477,8 @@ fn claude_allow_once_round_trip() {
         .env("TEMP", home_path.join("tmp"))
         .env("TMP", home_path.join("tmp"))
         .env("NO_COLOR", "1")
+        .env("DCG_PENDING_EXCEPTIONS_PATH", &pending_path)
+        .env("DCG_ALLOW_ONCE_PATH", &allow_once_path)
         .output()
         .expect("failed to run allow-once redeem");
 
@@ -1495,6 +1501,8 @@ fn claude_allow_once_round_trip() {
         .env("TEMP", home_path.join("tmp"))
         .env("TMP", home_path.join("tmp"))
         .env("NO_COLOR", "1")
+        .env("DCG_PENDING_EXCEPTIONS_PATH", &pending_path)
+        .env("DCG_ALLOW_ONCE_PATH", &allow_once_path)
         .env("DCG_HOOK_TIMEOUT_MS", SEMANTIC_TEST_TIMEOUT_MS)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2109,6 +2117,8 @@ fn codex_deny_creates_pending_exception_with_code() {
     // Use a persistent HOME (not run_codex_hook, which cleans up its tempdir)
     let home = tempfile::tempdir().expect("tempdir");
     let home_path = home.path().to_path_buf();
+    let pending_path = home_path.join(".config/dcg/pending_exceptions.jsonl");
+    let allow_once_path = home_path.join(".config/dcg/allow_once.jsonl");
     let system_path = std::env::var("PATH").unwrap_or_default();
 
     let payload = build_codex_payload("git reset --hard HEAD~1");
@@ -2121,6 +2131,8 @@ fn codex_deny_creates_pending_exception_with_code() {
         .env("TEMP", home_path.join("tmp"))
         .env("TMP", home_path.join("tmp"))
         .env("NO_COLOR", "1")
+        .env("DCG_PENDING_EXCEPTIONS_PATH", &pending_path)
+        .env("DCG_ALLOW_ONCE_PATH", &allow_once_path)
         .env("DCG_HOOK_TIMEOUT_MS", SEMANTIC_TEST_TIMEOUT_MS)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2158,6 +2170,8 @@ fn codex_deny_creates_pending_exception_with_code() {
 fn codex_allow_once_round_trip() {
     let home = tempfile::tempdir().expect("tempdir");
     let home_path = home.path().to_path_buf();
+    let pending_path = home_path.join(".config/dcg/pending_exceptions.jsonl");
+    let allow_once_path = home_path.join(".config/dcg/allow_once.jsonl");
     let system_path = std::env::var("PATH").unwrap_or_default();
 
     // Step 1: Codex deny — creates pending exception in hermetic HOME
@@ -2171,6 +2185,8 @@ fn codex_allow_once_round_trip() {
         .env("TEMP", home_path.join("tmp"))
         .env("TMP", home_path.join("tmp"))
         .env("NO_COLOR", "1")
+        .env("DCG_PENDING_EXCEPTIONS_PATH", &pending_path)
+        .env("DCG_ALLOW_ONCE_PATH", &allow_once_path)
         .env("DCG_HOOK_TIMEOUT_MS", SEMANTIC_TEST_TIMEOUT_MS)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2212,6 +2228,8 @@ fn codex_allow_once_round_trip() {
         .env("TEMP", home_path.join("tmp"))
         .env("TMP", home_path.join("tmp"))
         .env("NO_COLOR", "1")
+        .env("DCG_PENDING_EXCEPTIONS_PATH", &pending_path)
+        .env("DCG_ALLOW_ONCE_PATH", &allow_once_path)
         .output()
         .expect("failed to run allow-once redeem");
 
@@ -2234,6 +2252,8 @@ fn codex_allow_once_round_trip() {
         .env("TEMP", home_path.join("tmp"))
         .env("TMP", home_path.join("tmp"))
         .env("NO_COLOR", "1")
+        .env("DCG_PENDING_EXCEPTIONS_PATH", &pending_path)
+        .env("DCG_ALLOW_ONCE_PATH", &allow_once_path)
         .env("DCG_HOOK_TIMEOUT_MS", SEMANTIC_TEST_TIMEOUT_MS)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

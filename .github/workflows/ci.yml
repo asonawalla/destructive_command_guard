@@ -365,15 +365,14 @@ jobs:
           ./scripts/win_mcp_stdio.ps1
           if ($LASTEXITCODE -ne 0) { throw "win_mcp_stdio.ps1 reported failures (exit $LASTEXITCODE)" }
 
-      - name: Update/rollback e2e (real-Windows running-binary swap)
+      - name: Fork rollback guard e2e (real Windows)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # Hermetic (no network): fabricates a backup and runs `dcg update
-          # --rollback`, which restores over the RUNNING file-locked binary via the
-          # Windows-only swap_running_executable (rename to .exe.old + copy + restore
-          # on failure). Validates backup discovery, the running-binary swap, and a
-          # clean no-backup error.
+          # Hermetic (no network): fabricates an unauthenticated legacy backup,
+          # proves the custom-distribution guard refuses it before lookup/swap,
+          # and verifies the running binary remains byte-identical. The Windows
+          # rename/copy primitive is covered separately by its native Rust unit test.
           ./scripts/win_update_rollback.ps1
           if ($LASTEXITCODE -ne 0) { throw "win_update_rollback.ps1 reported failures (exit $LASTEXITCODE)" }
 

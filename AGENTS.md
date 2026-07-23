@@ -2,6 +2,31 @@
 
 > Guidelines for AI coding agents working in this Rust codebase.
 
+## MAINTAINED FORK OVERRIDE
+
+This branch belongs to `blueprint-audiences/destructive_command_guard`, with
+`Dicklesworthstone/destructive_command_guard` configured as the read-only
+upstream source. The fork-specific rules in this section supersede generic
+branch, release, and remote synchronization instructions below on every branch
+in this fork:
+
+- Preserve the stock-SQLite history spool and the embedded fork distribution
+  identity unless the user explicitly asks to retire them.
+- Never push to the `upstream` remote and never synchronize any fork branch to
+  `master`. Lower instructions that push `main:master`, publish an upstream
+  release, or push upstream tags are upstream-only reference material and must
+  not be executed in this fork.
+- Upstream releases are integrated on a disposable branch with the
+  ancestry-preserving merge procedure in `docs/fork-maintenance.md`, then
+  reviewed and verified before a merge-commit PR lands in the published branch;
+  squash and rebase merges are not allowed for upstream integration.
+- Do not use upstream install scripts to deploy the fork. Build from a recorded
+  commit and install the verified local artifact.
+
+The rationale and operating procedure are recorded in
+`docs/adr-003-stock-sqlite-history-spool.md` and
+`docs/fork-maintenance.md`.
+
 ---
 
 ## RULE 0 - THE FUNDAMENTAL OVERRIDE PREROGATIVE
@@ -73,7 +98,7 @@ We only use **Cargo** in this project, NEVER any other package manager.
 | `clap` + `clap_complete` | CLI argument parsing with shell completions |
 | `chrono` | RFC 3339 timestamps |
 | `ast-grep-core` + `ast-grep-language` | AST-based pattern matching for heredoc/inline-script content |
-| `fsqlite` | Telemetry database (FrankenSQLite with concurrent writing) |
+| `rusqlite` (`bundled`) | Stock SQLite history database; writes are serialized through the durable per-event spool |
 | `rust-mcp-sdk` | MCP server integration (stdio transport) |
 | `tokio` | Async runtime for MCP server mode |
 | `ratatui` + `comfy-table` + `indicatif` + `console` | TUI/CLI visual polish |
@@ -681,7 +706,9 @@ If CI thresholds change, update this section in the same change. The
 `coverage_threshold_docs` test checks that these documented values stay in sync
 with the workflow.
 
-Coverage is uploaded to Codecov for trend tracking. Dashboard: https://codecov.io/gh/Dicklesworthstone/destructive_command_guard
+Upstream coverage is uploaded to Codecov for trend tracking. That dashboard is
+not evidence for an unmerged fork branch:
+https://codecov.io/gh/Dicklesworthstone/destructive_command_guard
 
 ### Memory Tests Job
 

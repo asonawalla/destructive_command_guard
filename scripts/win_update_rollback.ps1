@@ -1,21 +1,15 @@
 #!/usr/bin/env pwsh
-# `dcg update --rollback` e2e (.7.2). Runs on windows-latest CI.
+# Fork rollback-guard e2e. Runs on windows-latest CI.
 #
-# Rollback ALWAYS restores the backup over current_exe() — the RUNNING, file-locked
-# binary. On Windows that goes through swap_running_executable (rename current to
-# <name>.exe.old, copy the backup in, restore-on-failure) — the exact path the bead
-# wants validated. (On Unix the same op is a direct fs::copy which Linux refuses
-# with ETXTBSY on a running binary; that is the Unix path, not what we validate.)
+# This distribution disables updater-managed rollback because legacy backup
+# metadata authenticates neither distribution identity nor content checksum.
+# The Windows swap primitive remains covered by its native Rust unit test. This
+# process-level harness proves a fabricated backup cannot bypass the fork guard,
+# the running binary remains byte-identical, and backup discovery stays read-only.
 #
 # Hermetic (NO network): we fabricate a backup under data_dir()\dcg\backups and run
-# `dcg update --rollback`. Cross-platform parts (backup discovery, metadata parse,
-# graceful behavior, binary stays intact) are checked everywhere; the actual
-# running-binary swap success is asserted only on Windows.
-#
-# The real network `dcg update` shells to `powershell -NoProfile -ExecutionPolicy
-# Bypass -File install.ps1`; that install path is covered by the install.ps1
-# hermetic smoke, and its powershell/ExecutionPolicy requirements are documented in
-# docs/windows.md. This script focuses on the rollback half.
+# `dcg update --rollback`. The custom-distribution guard must reject before
+# backup selection or replacement on every platform.
 #
 # Usage: pwsh scripts/win_update_rollback.ps1 [-Binary PATH] [-Verbose]
 # Exit: 0 pass | 1 fail | 2 setup error.
@@ -88,35 +82,41 @@ try {
     else { Fail "backup not discovered: exit $($lv.Code), out=$($lv.Out.Trim())" }
 
     Write-Host ""
-    Write-Host "=== Phase 2: rollback restores the RUNNING binary ==="
-    $rb = Run-Dcg @("update", "--rollback") "y`n"
-    if ($onWindows) {
-        if ($rb.Code -eq 0 -and $rb.Out -match 'rolled back|Successfully') {
-            Pass "Windows: 'update --rollback' replaced the running, file-locked binary (rename-then-copy swap)"
-        } else { Fail "Windows rollback failed: exit $($rb.Code), out=$($rb.Out.Trim())" }
-        if (Test-Path $destBin) { $v = Run-Dcg @("--version"); if ($v.Code -eq 0) { Pass "rolled-back binary still runs (--version OK)" } else { Fail "rolled-back binary does not run" } }
-        else { Fail "binary missing after rollback" }
-        $stale = Get-ChildItem -Path $dest -Filter '*.old' -ErrorAction SilentlyContinue
-        if (-not $stale) { Pass "no stale <name>.exe.old left behind after a successful swap" } else { Note "NOTE: leftover $($stale.Name) (cleaned on next run)" }
+    Write-Host "=== Phase 2: custom distribution refuses unauthenticated rollback ==="
+    $beforeHash = (Get-FileHash $destBin -Algorithm SHA256).Hash
+    $rb = Run-Dcg @("update", "--rollback")
+    if ($rb.Code -ne 0 -and
+        $rb.Out -match 'custom distribution' -and
+        $rb.Out -match 'checksum' -and
+        $rb.Out -match 'docs/fork-maintenance.md') {
+        Pass "'update --rollback' refused the unauthenticated backup before replacement"
     } else {
-        # Unix: fs::copy onto the running binary is refused (ETXTBSY) — this is the
-        # Unix path, NOT the validated Windows swap. Assert it fails GRACEFULLY and
-        # leaves the binary intact (rollback's restore-on-failure / atomicity).
-        if ($rb.Code -ne 0 -and $rb.Out -match 'Text file busy|os error 26|Rollback failed') {
-            Pass "Unix: rollback of the running binary fails gracefully (ETXTBSY) — the Windows rename-then-copy path is what CI validates"
-        } else { Note "Unix rollback returned exit $($rb.Code) (out=$($rb.Out.Trim().Substring(0,[Math]::Min(120,$rb.Out.Trim().Length))))" }
-        $v = Run-Dcg @("--version")
-        if ($v.Code -eq 0) { Pass "binary remains intact + runnable after the failed Unix rollback (not corrupted)" }
-        else { Fail "binary corrupted after failed rollback" }
+        Fail "custom rollback guard failed: exit $($rb.Code), out=$($rb.Out.Trim())"
     }
+    if (Test-Path $destBin) {
+        $afterHash = (Get-FileHash $destBin -Algorithm SHA256).Hash
+        if ($afterHash -eq $beforeHash) { Pass "running binary remained byte-identical" }
+        else { Fail "running binary changed despite rollback refusal" }
+        $v = Run-Dcg @("--version")
+        if ($v.Code -eq 0) { Pass "guarded binary still runs (--version OK)" }
+        else { Fail "guarded binary no longer runs" }
+    } else { Fail "binary missing after rollback refusal" }
+    $stale = Get-ChildItem -Path $dest -Filter '*.old' -ErrorAction SilentlyContinue
+    if (-not $stale) { Pass "rollback refusal created no stale <name>.exe.old" }
+    else { Fail "rollback refusal left stale swap file: $($stale.Name)" }
 
     Write-Host ""
-    Write-Host "=== Phase 3: rollback with NO backups errors cleanly (no crash) ==="
+    Write-Host "=== Phase 3: guard runs before empty-backup lookup ==="
     Remove-Item -Recurse -Force $bdir -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Path $bdir -Force | Out-Null
-    $nb = Run-Dcg @("update", "--rollback") "y`n"
-    if ($nb.Code -ne 0 -and $nb.Out -match 'No backup') { Pass "rollback with no backups -> clean 'No backup versions available' error (no crash)" }
-    else { Fail "rollback-no-backup unexpected: exit $($nb.Code), out=$($nb.Out.Trim())" }
+    $nb = Run-Dcg @("update", "--rollback")
+    if ($nb.Code -ne 0 -and
+        $nb.Out -match 'custom distribution' -and
+        $nb.Out -notmatch 'No backup versions available') {
+        Pass "distribution guard ran before backup lookup"
+    } else {
+        Fail "rollback-no-backup guard unexpected: exit $($nb.Code), out=$($nb.Out.Trim())"
+    }
 }
 finally {
     $env:APPDATA = $savedAppData; $env:XDG_DATA_HOME = $savedXdg; $env:HOME = $savedHome; $env:USERPROFILE = $savedUserProfile
@@ -124,5 +124,5 @@ finally {
 }
 
 Write-Host ""
-if ($script:fail -eq 0) { Write-Host "== update/rollback e2e: ALL CHECKS PASSED ==" -ForegroundColor Green; exit 0 }
-else { Write-Host "== update/rollback e2e: FAILURES ==" -ForegroundColor Red; exit 1 }
+if ($script:fail -eq 0) { Write-Host "== fork rollback guard e2e: ALL CHECKS PASSED ==" -ForegroundColor Green; exit 0 }
+else { Write-Host "== fork rollback guard e2e: FAILURES ==" -ForegroundColor Red; exit 1 }

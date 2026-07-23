@@ -877,6 +877,57 @@ fn test_update_version_flag_is_not_hijacked_by_top_level_version() {
 }
 
 #[test]
+fn test_fork_update_requires_explicit_upstream_consent_before_network_io() {
+    let output = run_dcg_isolated(&["update", "--version", "not-a-semver", "--force"], None);
+    let stderr = stderr_text(&output);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("blueprint-audiences/destructive_command_guard"),
+        "stderr: {stderr}"
+    );
+    #[cfg(not(windows))]
+    assert!(stderr.contains("--allow-upstream"), "stderr: {stderr}");
+    #[cfg(windows)]
+    {
+        assert!(
+            stderr.contains("pinned upstream installer"),
+            "stderr: {stderr}"
+        );
+        assert!(!stderr.contains("--allow-upstream"), "stderr: {stderr}");
+    }
+    assert!(
+        stderr.contains("docs/fork-maintenance.md"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("downloading"),
+        "the guard must fail before updater network/download work: {stderr}"
+    );
+}
+
+#[test]
+fn test_fork_disables_unauthenticated_updater_rollback() {
+    let output = run_dcg_isolated(&["update", "--rollback"], None);
+    let stderr = stderr_text(&output);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("blueprint-audiences/destructive_command_guard"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("checksum"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("docs/fork-maintenance.md"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("No backup versions available"),
+        "the distribution guard must run before backup lookup: {stderr}"
+    );
+}
+
+#[test]
 fn test_verbose_output_includes_diagnostics() {
     let output = run_dcg_isolated(&["test", "--verbose", "git reset --hard"], None);
     let stdout = stdout_text(&output);

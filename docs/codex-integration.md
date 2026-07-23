@@ -67,8 +67,9 @@ whereas the minimal JSON denial blocks correctly (#183).
 The implementation points are:
 
 - `src/hook.rs:output_denial_for_protocol` selects the minimal Codex JSON shape.
-- The deny branch in `src/main.rs` returns normally, so pending history writes
-  flush through `HistoryWriter::Drop`.
+- The deny branch in `src/main.rs` publishes the redacted history event to its
+  durable spool before returning normally. Replay into SQLite is opportunistic;
+  dropping `HistoryWriter` performs no storage I/O.
 - `src/hook.rs` keeps each other agent's established protocol-specific output
   path unchanged.
 
@@ -87,16 +88,13 @@ exit 0 still means allow.
 ## Manual Protocol Probe
 
 Use a throwaway repository when testing real destructive commands through an
-agent. For a cheap protocol-shape probe, you can pipe a Codex-shaped hook
-payload directly into a dcg binary without asking Codex to run anything:
-
-```bash
-printf '%s\n' \
-  '{"session_id":"s","turn_id":"turn-1","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git reset --hard HEAD~1"},"tool_use_id":"call-1"}' \
-  | ./target/release/dcg >/tmp/dcg-codex-stdout.txt 2>/tmp/dcg-codex-stderr.txt
-echo "exit=$?"
-wc -c /tmp/dcg-codex-stdout.txt /tmp/dcg-codex-stderr.txt
-```
+agent. Do not pipe a payload into a normally configured binary: hook mode can
+write history and pending-exception state and can self-heal a live Claude hook.
+Instead, run the hermetic candidate smoke in
+[`fork-maintenance.md`](fork-maintenance.md#build-and-install-the-fork). It
+isolates configuration, history, spool, pending exceptions, allow-once state,
+and allowlists; disables self-heal and update checks; and exercises both Codex
+allow and deny payloads.
 
 Expected result:
 
@@ -196,8 +194,8 @@ Performance-sensitive changes should keep these properties:
 - allowed commands stay silent and fast;
 - protocol detection stays O(1) over parsed hook metadata;
 - Codex serialization stays minimal and excludes dcg-only fields;
-- history writes flush through normal scope teardown rather than a special
-  process-exit path.
+- history events are durably published before the decision returns; scope
+  teardown and `HistoryWriter::Drop` perform no storage I/O.
 
 The `codex_deny` benchmark exists to catch regressions in the Codex denial path.
 
@@ -205,15 +203,18 @@ The `codex_deny` benchmark exists to catch regressions in the Codex denial path.
 
 For existing users upgrading from older dcg versions:
 
-1. Upgrade the dcg binary first.
-2. Re-run the installer so `~/.codex/hooks.json` points to the upgraded binary.
+1. Build and verify the approved fork commit first.
+2. Install it with the staged replacement procedure in
+   `docs/fork-maintenance.md`, then verify that `~/.codex/hooks.json` points to
+   that exact absolute path.
 3. Confirm Codex is 0.125.0 or newer.
 4. Run `codex login status` if you plan to use the real-Codex e2e harness.
 5. Run the manual protocol probe above before testing against a real repository.
 
-If Codex has stale hooks that still point to an old binary, the safest fix is to
-run dcg's installer or uninstaller. They update only dcg-owned hook entries and
-preserve coexisting hooks.
+If Codex has a stale dcg hook, preserve the file, update only the dcg-owned
+command entry to the verified fork path, validate the resulting JSON, and leave
+coexisting hooks unchanged. Do not run the upstream installer or uninstaller:
+on this branch they replace or remove the fork and can touch history state.
 
 ## Known Limitation: Codex `unified_exec` Path (Windows Desktop / CLI)
 

@@ -8,45 +8,360 @@ Windows-specific behavior, paths, default protection, and honest limitations.
 
 ## Install / update / uninstall
 
-Install with PowerShell:
+This fork has no native Windows release artifact. Build a reviewed immutable
+commit with the pinned Rust toolchain. The hardened operator snippets below
+require supported PowerShell 7.4+ (`pwsh`); the `dcg.exe` binary itself does not. They disable
+PowerShell's optional native-stderr promotion and check `$LASTEXITCODE`
+explicitly, so dcg's intentional distribution banner on stderr is not treated
+as a command failure:
 
 ```powershell
-& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/Dicklesworthstone/destructive_command_guard/main/install.ps1"))) -EasyMode -Verify
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion -lt [version]'7.4') { throw 'PowerShell 7.4+ is required' }
+$PSNativeCommandUseErrorActionPreference = $false
+$ApprovedSha = 'APPROVED_FULL_COMMIT_SHA'
+git clone https://github.com/blueprint-audiences/destructive_command_guard.git
+if ($LASTEXITCODE -ne 0) { throw 'git clone failed' }
+Set-Location destructive_command_guard
+git fetch origin fix/vanilla-sqlite-history-spool
+if ($LASTEXITCODE -ne 0) { throw 'git fetch failed' }
+git checkout --detach $ApprovedSha
+if ($LASTEXITCODE -ne 0) { throw 'git checkout failed' }
+$ResolvedSha = git rev-parse HEAD
+if (($LASTEXITCODE -ne 0) -or ($ResolvedSha -ne $ApprovedSha)) {
+  throw 'source SHA mismatch'
+}
+$SourceStatus = git status --porcelain
+if ($LASTEXITCODE -ne 0) { throw 'git status failed' }
+if ($SourceStatus) { throw 'source checkout is not clean' }
+cargo build --locked --release
+if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+.\target\release\dcg.exe --version
+if ($LASTEXITCODE -ne 0) { throw 'candidate version check failed' }
+Get-FileHash .\target\release\dcg.exe -Algorithm SHA256
 ```
 
-- `-EasyMode` adds the install directory (`%USERPROFILE%\.local\bin` by default)
-  to your **User** `PATH` and makes `dcg` available in the current session.
-- `-Verify` runs a post-install self-test.
-- `-Version vX.Y.Z` pins a specific release; `-Dest <dir>` changes the install
-  location; `-ArtifactUrl <url|file://>` installs from a specific artifact.
-- `-RequireMinisign` requires both the adjacent `.minisig` and the `minisign`
-  verifier. `-MinisignSignatureUrl <url|file://>` overrides that sidecar source
-  for mirrors and hermetic/offline installs.
+Replace the placeholder with an approved 40-character commit. Before replacing
+the live executable, close Codex and every other agent that can invoke dcg and
+verify no `dcg.exe` process remains. Stage the candidate in the destination
+directory, copy the old binary to a unique backup, verify that copy, then use
+`Move-Item -Force` for the final replacement. Windows cannot replace a running
+executable reliably. Follow the cross-platform identity, history-smoke,
+quiescent-snapshot, and Codex `hooks.json` checks in
+[`fork-maintenance.md`](fork-maintenance.md#build-and-install-the-fork).
 
-The installer auto-selects `dcg-x86_64-pc-windows-msvc.zip` or
-`dcg-aarch64-pc-windows-msvc.zip` from the host architecture, falling back to
-the x64 artifact under Windows-on-ARM emulation if an older release has no
-native ARM64 asset. It **verifies the SHA256 checksum** (required), verifies a
-present `.minisig` against the embedded release key (key ID
-`36B847D11BA5A0D0`) when `minisign` is on `PATH`, and independently verifies a
-**Sigstore/cosign** signature when `cosign` and a trusted bundle are available.
-A present but invalid minisign signature is always fatal; by default a missing
-sidecar/tool warns and continues unless `-RequireMinisign` is supplied.
-
-Update via the built-in updater (re-runs `install.ps1`):
+The default per-user staging sequence is:
 
 ```powershell
-dcg update
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion -lt [version]'7.4') { throw 'PowerShell 7.4+ is required' }
+$PSNativeCommandUseErrorActionPreference = $false
+$Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+$LiveDir = Join-Path $env:USERPROFILE '.local\bin'
+$Live = Join-Path $LiveDir 'dcg.exe'
+$Candidate = Join-Path $LiveDir "dcg.blueprint-candidate-$ApprovedSha.exe"
+$BackupDir = Join-Path $env:LOCALAPPDATA 'dcg-fork\backups'
+$Backup = Join-Path $BackupDir "dcg-before-blueprint-$Stamp.exe"
+if ((Test-Path $Candidate) -or (Test-Path $Backup)) { throw 'staging path exists' }
+New-Item -ItemType Directory -Force -Path $LiveDir, $BackupDir | Out-Null
+Copy-Item .\target\release\dcg.exe $Candidate
+& $Candidate --version
+if ($LASTEXITCODE -ne 0) { throw 'candidate version check failed' }
+$CandidateHash = (Get-FileHash $Candidate -Algorithm SHA256).Hash
+Write-Host "candidate sha256=$CandidateHash"
+if (Test-Path $Live) {
+  Copy-Item $Live $Backup
+  if ((Get-FileHash $Live).Hash -ne (Get-FileHash $Backup).Hash) {
+    throw 'binary backup verification failed'
+  }
+}
 ```
 
-Uninstall:
+Before promoting the candidate, run a native functional smoke with every
+mutable path isolated from operator state. The function restores the caller's
+environment and working directory even on failure:
 
 ```powershell
-irm https://raw.githubusercontent.com/Dicklesworthstone/destructive_command_guard/main/uninstall.ps1 | iex
+if ($PSVersionTable.PSVersion -lt [version]'7.4') { throw 'PowerShell 7.4+ is required' }
+$PSNativeCommandUseErrorActionPreference = $false
+function Invoke-ForkSmoke([string]$Binary) {
+  $ErrorActionPreference = 'Stop'
+  $SmokeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid())
+  New-Item -ItemType Directory -Path $SmokeRoot | Out-Null
+  $SmokeConfig = Join-Path $SmokeRoot 'config.toml'
+  [System.IO.File]::WriteAllText(
+    $SmokeConfig,
+    "[general]`nself_heal_hook = false`ncheck_updates = false`n" +
+      "[history]`nenabled = true`nredaction_mode = `"pattern`"`n",
+    [System.Text.UTF8Encoding]::new($false)
+  )
+  $Names = @('DCG_CONFIG', 'DCG_HISTORY_DB', 'DCG_HISTORY_DISABLED',
+    'DCG_PENDING_EXCEPTIONS_PATH', 'DCG_ALLOW_ONCE_PATH',
+    'DCG_HISTORY_ENABLED', 'DCG_HISTORY_REDACTION_MODE', 'DCG_PACKS',
+    'DCG_DISABLE', 'DCG_CUSTOM_PATHS', 'DCG_POLICY_DEFAULT_MODE',
+    'DCG_POLICY_OBSERVE_UNTIL', 'DCG_SELF_HEAL_HOOK',
+    'DCG_ALLOW_ONCE_SECRET', 'DCG_SESSION_ID', 'DCG_NO_SELF_HEAL',
+    'DCG_NO_UPDATE_CHECK', 'DCG_BYPASS', 'XDG_CONFIG_HOME',
+    'DCG_ALLOWLIST_SYSTEM_PATH')
+  $Saved = @{}
+  foreach ($Name in $Names) {
+    $Saved[$Name] = [Environment]::GetEnvironmentVariable($Name, 'Process')
+  }
+  $OldLocation = Get-Location
+  try {
+    foreach ($Name in $Names) {
+      [Environment]::SetEnvironmentVariable($Name, $null, 'Process')
+    }
+    [Environment]::SetEnvironmentVariable('DCG_CONFIG', $SmokeConfig, 'Process')
+    [Environment]::SetEnvironmentVariable('DCG_HISTORY_DB',
+      (Join-Path $SmokeRoot 'history.db'), 'Process')
+    [Environment]::SetEnvironmentVariable('DCG_HISTORY_DISABLED', $null, 'Process')
+    [Environment]::SetEnvironmentVariable('DCG_PENDING_EXCEPTIONS_PATH',
+      (Join-Path $SmokeRoot 'pending.jsonl'), 'Process')
+    [Environment]::SetEnvironmentVariable('DCG_ALLOW_ONCE_PATH',
+      (Join-Path $SmokeRoot 'allow-once.jsonl'), 'Process')
+    [Environment]::SetEnvironmentVariable('DCG_NO_SELF_HEAL', '1', 'Process')
+    [Environment]::SetEnvironmentVariable('DCG_NO_UPDATE_CHECK', '1', 'Process')
+    [Environment]::SetEnvironmentVariable('XDG_CONFIG_HOME',
+      (Join-Path $SmokeRoot 'xdg-config'), 'Process')
+    [Environment]::SetEnvironmentVariable('DCG_ALLOWLIST_SYSTEM_PATH',
+      (Join-Path $SmokeRoot 'system-allowlist.toml'), 'Process')
+    Set-Location $SmokeRoot
+
+    $VersionText = (& $Binary --version 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or
+        $VersionText -notmatch 'Distribution: blueprint-audiences/destructive_command_guard') {
+      throw 'candidate does not identify the Blueprint fork distribution'
+    }
+    $UpdateText = (& $Binary update --version not-a-semver --force 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or
+        $UpdateText -notmatch 'blueprint-audiences/destructive_command_guard' -or
+        $UpdateText -notmatch 'pinned upstream installer' -or
+        $UpdateText -match '(?i)download|installing') {
+      throw 'candidate updater guard did not fail closed before download work'
+    }
+
+    $AllowPayload = @{ session_id='fork-smoke'; turn_id='allow-1';
+      hook_event_name='PreToolUse'; tool_name='Bash';
+      tool_input=@{command='git status'}; tool_use_id='allow-1' } |
+      ConvertTo-Json -Compress
+    $AllowOut = $AllowPayload | & $Binary
+    if ($LASTEXITCODE -ne 0 -or $AllowOut) { throw 'allow hook smoke failed' }
+
+    $DenyPayload = @{ session_id='fork-smoke'; turn_id='deny-1';
+      hook_event_name='PreToolUse'; tool_name='Bash';
+      tool_input=@{command='git reset --hard HEAD~1'}; tool_use_id='deny-1' } |
+      ConvertTo-Json -Compress
+    $Deny = ($DenyPayload | & $Binary) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or
+        $Deny.hookSpecificOutput.permissionDecision -ne 'deny') {
+      throw 'deny hook smoke failed'
+    }
+
+    $Replay = (& $Binary history replay-spool --json) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $Replay.lock_busy -or $Replay.pending -ne 0 -or
+        $Replay.deferred -ne 0 -or $Replay.quarantined -ne 0) {
+      throw 'spool replay smoke failed'
+    }
+    $Stats = (& $Binary history stats --json) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $Stats.total_commands -ne 2 -or
+        $Stats.outcomes.allowed -ne 1 -or $Stats.outcomes.denied -ne 1) {
+      throw 'history materialization smoke failed'
+    }
+    & $Binary history check --strict --json | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'strict history check failed' }
+  } finally {
+    Set-Location $OldLocation
+    foreach ($Name in $Names) {
+      [Environment]::SetEnvironmentVariable($Name, $Saved[$Name], 'Process')
+    }
+  }
+  Write-Host "isolated smoke artifacts retained at $SmokeRoot"
+}
+
+Invoke-ForkSmoke $Candidate
+Move-Item -Force $Candidate $Live
+if ((Get-FileHash $Live -Algorithm SHA256).Hash -ne $CandidateHash) {
+  throw 'promoted binary checksum mismatch'
+}
+& $Live --version
+if ($LASTEXITCODE -ne 0) { throw 'promoted binary version check failed' }
 ```
 
-`uninstall.ps1` removes `dcg.exe`, the exact User `PATH` entry the installer
-added, dcg-owned Claude Code and Codex hooks, and dcg config/history directories.
+Merge the verified absolute path without overwriting coexisting hooks. This
+replaces only command hooks whose executable basename is exactly `dcg` or
+`dcg.exe`, writes UTF-8 without a BOM, reloads the file, and requires exactly
+one exact Bash command entry:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion -lt [version]'7.4') { throw 'PowerShell 7.4+ is required' }
+$PSNativeCommandUseErrorActionPreference = $false
+$HooksPath = Join-Path $env:USERPROFILE '.codex\hooks.json'
+$LiveCommand = '"' + $Live + '"'
+$HooksExisted = Test-Path $HooksPath
+if ($HooksExisted) {
+  $OriginalHooksHash = (Get-FileHash $HooksPath -Algorithm SHA256).Hash
+  $Config = Get-Content -Raw -Encoding UTF8 -LiteralPath $HooksPath | ConvertFrom-Json
+} else {
+  New-Item -ItemType Directory -Force -Path (Split-Path $HooksPath) | Out-Null
+  $Config = [pscustomobject]@{}
+}
+if ($Config -isnot [pscustomobject]) { throw 'hooks.json root must be an object' }
+$HooksProperty = $Config.PSObject.Properties['hooks']
+if ($null -eq $HooksProperty) {
+  $Config | Add-Member -NotePropertyName hooks -NotePropertyValue ([pscustomobject]@{})
+} elseif ($Config.hooks -isnot [pscustomobject]) {
+  throw 'hooks.json hooks must be an object'
+}
+$PreToolUseProperty = $Config.hooks.PSObject.Properties['PreToolUse']
+if ($null -eq $PreToolUseProperty) {
+  $Config.hooks | Add-Member -NotePropertyName PreToolUse -NotePropertyValue @()
+} elseif ($Config.hooks.PreToolUse -isnot [System.Array]) {
+  throw 'hooks.json hooks.PreToolUse must be an array'
+}
+
+function Get-DcgCommandName([string]$Command) {
+  if ([string]::IsNullOrWhiteSpace($Command)) { return '' }
+  $Trimmed = $Command.Trim()
+  if ($Trimmed.StartsWith('"')) {
+    $End = $Trimmed.IndexOf('"', 1)
+    if ($End -gt 0) { $Program = $Trimmed.Substring(1, $End - 1) }
+    else { $Program = $Trimmed.Trim('"') }
+  } elseif ($Trimmed.StartsWith("'")) {
+    $End = $Trimmed.IndexOf("'", 1)
+    if ($End -gt 0) { $Program = $Trimmed.Substring(1, $End - 1) }
+    else { $Program = $Trimmed.Trim("'") }
+  } else {
+    $Program = ($Trimmed -split '\s+', 2)[0]
+  }
+  $Name = ((($Program -replace '\\', '/') -split '/')[-1]).ToLowerInvariant()
+  if ($Name -ne 'dcg' -and $Name -ne 'dcg.exe' -and
+      $Trimmed -match '(?i)(?:^|[^A-Za-z0-9_.-])dcg(?:\.exe)?(?:$|[^A-Za-z0-9_.-])') {
+    throw 'ambiguous command containing dcg; quote a direct path or review manually'
+  }
+  return $Name
+}
+
+function Test-DcgHookCommand([string]$Command) {
+  if ($Command.Trim() -eq $Live) { return $true }
+  $Name = Get-DcgCommandName $Command
+  return ($Name -eq 'dcg') -or ($Name -eq 'dcg.exe')
+}
+
+$Retained = [System.Collections.Generic.List[object]]::new()
+foreach ($Entry in @($Config.hooks.PreToolUse)) {
+  if ($Entry -isnot [pscustomobject] -or $Entry.matcher -isnot [string] -or
+      $Entry.hooks -isnot [System.Array]) {
+    throw 'malformed PreToolUse hook entry'
+  }
+  foreach ($Hook in @($Entry.hooks)) {
+    if ($Hook -isnot [pscustomobject]) { throw 'malformed command hook entry' }
+    if ($Hook.type -eq 'command' -and $Hook.command -isnot [string]) {
+      throw 'command hook is missing a string command'
+    }
+  }
+  if ($Entry.matcher -eq 'Bash') {
+    $OtherHooks = @($Entry.hooks | Where-Object {
+      -not (($_.type -eq 'command') -and (Test-DcgHookCommand $_.command))
+    })
+    if ($OtherHooks.Count -gt 0) {
+      $Entry.hooks = $OtherHooks
+      $Retained.Add($Entry)
+    }
+  } else {
+    $Retained.Add($Entry)
+  }
+}
+$ForkEntry = [ordered]@{
+  matcher = 'Bash'
+  hooks = @([ordered]@{ type = 'command'; command = $LiveCommand })
+}
+$Config.hooks.PreToolUse = @($ForkEntry) + @($Retained)
+$Json = $Config | ConvertTo-Json -Depth 100
+$HooksTemp = Join-Path (Split-Path $HooksPath) `
+  ('.hooks.json.blueprint-' + [guid]::NewGuid() + '.tmp')
+if (Test-Path $HooksTemp) { throw 'temporary hook path already exists' }
+[System.IO.File]::WriteAllText(
+  $HooksTemp,
+  $Json + [Environment]::NewLine,
+  [System.Text.UTF8Encoding]::new($false)
+)
+$Bytes = [System.IO.File]::ReadAllBytes($HooksTemp)
+if (($Bytes.Length -ge 3) -and $Bytes[0] -eq 0xEF -and
+    $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) {
+  throw 'hooks.json unexpectedly has a UTF-8 BOM'
+}
+$Reloaded = Get-Content -Raw -Encoding UTF8 -LiteralPath $HooksTemp | ConvertFrom-Json
+$AllDcgCommands = @(
+  foreach ($Entry in @($Reloaded.hooks.PreToolUse)) {
+    foreach ($Hook in @($Entry.hooks)) {
+      if ($Hook.type -eq 'command' -and (Test-DcgHookCommand $Hook.command)) {
+        [pscustomobject]@{ matcher = $Entry.matcher; command = $Hook.command }
+      }
+    }
+  }
+)
+$ExactMatches = @(
+  $AllDcgCommands |
+    Where-Object { $_.matcher -eq 'Bash' -and $_.command -eq $LiveCommand }
+)
+if ($AllDcgCommands.Count -ne 1 -or $ExactMatches.Count -ne 1) {
+  throw 'expected exactly one dcg hook and one exact verified fork command'
+}
+if ($HooksExisted) {
+  $HookStamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+  $HooksBackup = "$HooksPath.before-blueprint-$HookStamp"
+  if (Test-Path $HooksBackup) { throw 'hook backup path already exists' }
+  Copy-Item $HooksPath $HooksBackup
+  if ((Get-FileHash $HooksPath).Hash -ne (Get-FileHash $HooksBackup).Hash) {
+    throw 'hook configuration backup verification failed'
+  }
+  if ((Get-FileHash $HooksPath -Algorithm SHA256).Hash -ne $OriginalHooksHash) {
+    throw 'hooks.json changed concurrently; refusing to overwrite it'
+  }
+  [System.IO.File]::Replace($HooksTemp, $HooksPath, $null)
+} else {
+  Move-Item $HooksTemp $HooksPath
+}
+$Final = Get-Content -Raw -Encoding UTF8 -LiteralPath $HooksPath | ConvertFrom-Json
+$FinalMatches = @(
+  $Final.hooks.PreToolUse |
+    Where-Object { $_.matcher -eq 'Bash' } |
+    ForEach-Object { $_.hooks } |
+    Where-Object { $_.type -eq 'command' -and $_.command -eq $LiveCommand }
+)
+if ($FinalMatches.Count -ne 1) { throw 'final hook validation failed' }
+```
+
+Open Codex `/hooks` once to trust the merged hook.
+
+Upstream release checks remain available:
+
+```powershell
+& $Live update --check
+```
+
+A bare upstream-installing `dcg update` refuses on this distribution.
+`dcg update --allow-upstream` fails closed on Windows because a waiting dcg.exe
+cannot safely be overwritten by `install.ps1`. To decommission, quiesce writers,
+snapshot all history state, close every dcg.exe, then run a pinned upstream
+installer directly. Before any upstream hook restarts, disable its effective
+history or point it at a distinct fresh disposable absolute database; never
+point it at the preserved v7 database or spool. Either choice interrupts
+required history, so if continuous history is required, do not decommission
+until upstream supports v7 and this spool. The exact verified installer
+procedure is in
+[`fork-maintenance.md`](fork-maintenance.md#pinned-windows-upstream-retirement).
+`dcg update --rollback` is disabled on the fork because its
+backup metadata has no distribution identity or checksum.
+
+Do not use the upstream `install.ps1` or `uninstall.ps1` to maintain this fork.
+For uninstall, first stop publishers, preserve the binary, effective config,
+resolved database, WAL/SHM files, and complete spool, then remove only the
+verified dcg-owned hook entry and fork binary. Upstream uninstall logic targets
+its own conventional/legacy paths and does not prove that a custom or
+platform-native history location was preserved or removed.
 
 ## File locations on Windows
 
@@ -57,7 +372,7 @@ dcg resolves its own config/state via the `dirs` crate (never hardcoded Unix pat
 | User config | `%APPDATA%\dcg\config.toml` (and `~/.config/dcg/` is also honored) |
 | User allowlist | `%APPDATA%\dcg\allowlist.toml` |
 | **System config / allowlist** | The implicit `%ProgramData%\dcg\` layer is ignored on native Windows until dcg can validate ACLs, reparse points, and opened-file identity. An explicitly selected `DCG_CONFIG` or `DCG_ALLOWLIST_SYSTEM_PATH` remains user-trusted. |
-| History DB / pending exceptions | under `%APPDATA%` / `%LOCALAPPDATA%` |
+| History DB / pending exceptions | Platform config/state directories selected by `dirs`; `DCG_HISTORY_DB` wins. Treat `dcg history spool-status --json` as authoritative for the selected spool. |
 | Project config | Automatic `.dcg.toml` discovery is ignored on native Windows until equivalent path validation exists; use `DCG_CONFIG=.dcg.toml` after review for explicit full authority. |
 | Project allowlist | `.dcg\allowlist.toml` is inactive unless `DCG_CONFIG` explicitly selects the reviewed repo-root `.dcg.toml`. |
 
@@ -102,7 +417,9 @@ Windows patterns are **case-insensitive** (`RD /S /Q` == `rd /s /q`,
 ## Per-agent hook coverage on Windows
 
 Runtime protocol detection is platform-agnostic — every supported agent's hook
-wire format is recognized on Windows. Hook *configuration* coverage:
+wire format is recognized on Windows. The table below describes upstream
+installer automation; a fork install must instead merge these entries manually
+so they point to the verified fork binary:
 
 | Agent | Config path | Configured by |
 |-------|-------------|---------------|
@@ -130,37 +447,42 @@ wire format is recognized on Windows. Hook *configuration* coverage:
   stderr automatically, but enabling it on *legacy* conhost's stderr handle would
   require an `unsafe SetConsoleMode`, which this crate forbids
   (`#![forbid(unsafe_code)]`). Set `NO_COLOR=1` for guaranteed plain output.
-- **System config layer**: lives at `%ProgramData%\dcg` (there is no `/etc` on
-  Windows); absent → the layer is simply not loaded.
-- **History DB is best-effort telemetry under heavy concurrency.** The fsqlite
-  history DB is validated on real Windows by a CI stress test
-  (`scripts/win_history_concurrency.ps1`): concurrent writer processes never
-  corrupt it and a killed writer never wedges later runs. History writes are
-  *best-effort* — under extreme concurrent-process contention a few decision
-  records may not land, because logging must never block or break the security
-  hook. This is **by design** (and reproduces on Linux too, so it is not a
-  Windows-specific defect); the block/allow decision itself is always correct and
-  the DB never corrupts. Sequential / normal use records every decision.
+- **System config layer**: the implicit `%ProgramData%\dcg` layer is ignored on
+  native Windows even if that directory exists; an explicitly selected
+  `DCG_CONFIG` or `DCG_ALLOWLIST_SYSTEM_PATH` remains user-trusted.
+- **History uses stock SQLite behind a durable per-event spool.** Hook
+  processes publish immutable, checksummed spool files; only the replay-lock
+  owner writes SQLite. The Windows CI stress test
+  (`scripts/win_history_concurrency.ps1`) exercises concurrent publishers and
+  killed-process recovery. A successful publish means the event is durable,
+  even if SQLite materialization remains pending. Publication can still fail
+  (for example, disk full or permissions); that failure is logged and never
+  changes the block/allow decision. Inspect `dcg history spool-status --json`
+  and explicitly replay pending work with
+  `dcg history replay-spool --json`.
 - **Fuzzing** stays Linux/macOS-only (`cargo-fuzz` does not support `windows-msvc`);
   it does not affect the shipping binary, which builds and tests on `windows-msvc`.
 - **No Authenticode signature (decision).** `dcg.exe` is **not** Authenticode
   code-signed, so first-run on Windows may show a SmartScreen *"Windows protected
   your PC"* prompt or an unknown-publisher UAC dialog (choose **More info → Run
   anyway**). This is a deliberate decision, not an oversight:
-  - Every release artifact has a mandatory **SHA-256 checksum**; starting with
-    v0.6.7 it also has a long-lived **minisign** sidecar. The installer verifies
-    the checksum unconditionally and the signature whenever `minisign` is
-    available before clearing the **Mark-of-the-Web** (`Unblock-File`).
-    Actions-OIDC releases can additionally carry a trusted, keyless
-    **Sigstore/cosign** bundle.
+  - Upstream release artifacts have mandatory **SHA-256 checksums**; starting
+    with v0.6.7 they also have long-lived **minisign** sidecars. The upstream
+    installer verifies the checksum and, when available, the signature before
+    clearing the **Mark-of-the-Web** (`Unblock-File`). Actions-OIDC upstream
+    releases can additionally carry a trusted keyless **Sigstore/cosign**
+    bundle. These statements do not authenticate a local fork build.
+  - This fork has no published release artifact. Authenticate it by the
+    approved source commit and the locally recorded candidate/binary SHA-256.
   - An EV/OV Authenticode certificate carries real annual cost + identity-vetting
     overhead that doesn't fit a solo-maintainer, no-outside-contributions project;
     and SmartScreen *reputation* still accrues per-download even once signed, so a
     fresh certificate would not immediately remove the prompt.
   - If Windows demand grows, the lowest-friction path is **Azure Trusted Signing**
     (CI-time signing via `AzureSignTool` in `dist.yml`, verified with
-    `signtool verify /pa`); revisit then. Until then, rely on the mandatory
-    checksum plus the cosign verification path when a trusted bundle is present.
+    `signtool verify /pa`); revisit if this fork starts publishing artifacts.
+    Today, fork provenance is the approved source commit plus its locally
+    recorded binary checksum.
 
 ## Test harnesses on Windows
 
@@ -184,9 +506,11 @@ PowerShell ports of the shell E2E suites run on `windows-latest` CI (and locally
   `LockFileEx` pending-exception ops, no sharing violations),
   `scripts/win_color_nocolor.ps1` (no raw ANSI escape leaks under NO_COLOR /
   redirection), `scripts/win_mcp_stdio.ps1` (`dcg mcp-server` stdio handshake with
-  no first-read hang), `scripts/win_update_rollback.ps1` (`dcg update --rollback`
-  running-binary swap), and `scripts/win_interactive_nontty.ps1` (interactive
-  prompts never hang in non-TTY mode). These run on `windows-latest` every build.
+  no first-read hang), `scripts/win_update_rollback.ps1` (fork rollback refusal
+  plus binary immutability), and `scripts/win_interactive_nontty.ps1`
+  (interactive prompts never hang in non-TTY mode). The underlying Windows
+  rename/copy swap has a native Rust unit test. These run on `windows-latest`
+  every build.
 
 Two checks have a residual that genuinely needs human eyes on real consoles and
 stay **manual**: (1) **cross-console color rendering** — confirming colors look
@@ -208,16 +532,17 @@ is intentionally not ported.
 
 ## Troubleshooting
 
-- **`dcg` not found after install**: `-EasyMode` updates the User `PATH`; open a
-  new terminal (or it is available in the install session). Without `-EasyMode`,
-  add `%USERPROFILE%\.local\bin` to `PATH` yourself.
-- **`dcg update` / `dcg rollback`**: these shell out to `powershell` and require
-  it on `PATH`; they may be restricted under AppLocker / Constrained Language Mode.
-- **cosign optional**: install verifies the checksum unconditionally and the
-  Sigstore signature only when `cosign` and a trusted release bundle are present.
-- **minisign strict mode**: a present invalid signature always aborts. Use
-  `-RequireMinisign` to also abort when the `.minisig` sidecar or verifier is
-  unavailable; the embedded key ID is `36B847D11BA5A0D0`.
+- **`dcg` not found after the source-build install**: the hook uses the verified
+  absolute path and does not require `PATH`. For interactive administration,
+  invoke `%USERPROFILE%\.local\bin\dcg.exe` explicitly or add that directory to
+  the User `PATH` yourself.
+- **Fork updates:** `dcg update --check` only checks upstream releases; bare
+  update and updater-managed rollback refuse. Windows decommission must happen
+  after dcg.exe exits by running a pinned upstream PowerShell installer
+  directly; it can be restricted by AppLocker / Constrained Language Mode.
+- **Upstream signatures are not fork provenance**: `cosign`, minisign, and
+  upstream installer flags apply only to upstream release artifacts. This fork
+  is verified by approved source commit and locally recorded SHA-256.
 - **Plain output**: `NO_COLOR=1`, `DCG_NO_COLOR=1`, or piping to a file disables
   all color/escape output.
 

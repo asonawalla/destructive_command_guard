@@ -21,6 +21,44 @@ const REPO_OWNER: &str = "Dicklesworthstone";
 /// GitHub repository name.
 const REPO_NAME: &str = "destructive_command_guard";
 
+/// Identity embedded in builds produced from this maintained fork.
+///
+/// This deliberately differs from [`UPSTREAM_DISTRIBUTION_ID`]. The updater
+/// uses that distinction to prevent an upstream installer from silently
+/// replacing the fork's history implementation.
+pub const DISTRIBUTION_ID: &str = "blueprint-audiences/destructive_command_guard";
+
+/// Canonical identity of the upstream distribution queried for release notices.
+pub const UPSTREAM_DISTRIBUTION_ID: &str = "Dicklesworthstone/destructive_command_guard";
+
+/// Upstream release on which this fork build is based.
+///
+/// Keep this synchronized with `package.metadata.dcg-distribution` whenever
+/// the fork integrates an upstream release. Update checks compare against this
+/// stable release rather than treating the fork's SemVer prerelease suffix as
+/// older than its base.
+pub const UPSTREAM_BASE_VERSION: &str = "0.6.9";
+
+/// Whether the running binary contains distribution-specific changes.
+#[must_use]
+pub fn is_custom_distribution() -> bool {
+    DISTRIBUTION_ID != UPSTREAM_DISTRIBUTION_ID
+}
+
+fn custom_decommission_guidance_for(is_windows: bool) -> &'static str {
+    if is_windows {
+        "Close dcg and follow docs/fork-maintenance.md to run a pinned upstream installer; the running binary refuses self-replacement."
+    } else {
+        "Run 'dcg update --allow-upstream' only to intentionally replace the fork with upstream."
+    }
+}
+
+/// Platform-correct retirement guidance for this custom distribution.
+#[must_use]
+pub fn custom_decommission_guidance() -> &'static str {
+    custom_decommission_guidance_for(cfg!(windows))
+}
+
 /// Result of a version check operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionCheckResult {
@@ -433,6 +471,17 @@ pub fn format_backup_list(backups: &[BackupEntry], use_color: bool) -> String {
     use std::fmt::Write;
 
     if backups.is_empty() {
+        if is_custom_distribution() {
+            return if use_color {
+                "\x1b[33mNo backup versions available.\x1b[0m\n\
+                 Updater-managed rollback is disabled for this custom distribution; use docs/fork-maintenance.md."
+                    .to_string()
+            } else {
+                "No backup versions available.\n\
+                 Updater-managed rollback is disabled for this custom distribution; use docs/fork-maintenance.md."
+                    .to_string()
+            };
+        }
         return if use_color {
             "\x1b[33mNo backup versions available.\x1b[0m\n\
              Run 'dcg update' to create a backup of the current version."
@@ -483,7 +532,13 @@ pub fn format_backup_list(backups: &[BackupEntry], use_color: bool) -> String {
     }
 
     writeln!(output).ok();
-    if use_color {
+    if is_custom_distribution() {
+        writeln!(
+            output,
+            "Updater-managed rollback is disabled for this custom distribution; verify and install a retained fork binary using docs/fork-maintenance.md."
+        )
+        .ok();
+    } else if use_color {
         writeln!(
             output,
             "Use '\x1b[1mdcg update --rollback\x1b[0m' to restore the most recent backup"
@@ -521,6 +576,12 @@ fn read_cache() -> Option<VersionCheckResult> {
     let content = fs::read_to_string(&path).ok()?;
     let cached: CachedCheck = serde_json::from_str(&content).ok()?;
 
+    // A cache written by another binary version can invert the result after an
+    // install, rollback, or fork build. Treat it as stale regardless of age.
+    if !cache_matches_running_version(&cached.result.current_version, current_version()) {
+        return None;
+    }
+
     // Check if cache is still valid
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -532,6 +593,10 @@ fn read_cache() -> Option<VersionCheckResult> {
     } else {
         None
     }
+}
+
+fn cache_matches_running_version(cached_version: &str, running_version: &str) -> bool {
+    cached_version == running_version
 }
 
 /// Read a cached version check result if it is still fresh.
@@ -594,6 +659,28 @@ pub const fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// Version used when comparing upstream releases with this distribution.
+#[must_use]
+pub fn upstream_comparison_version() -> &'static str {
+    if is_custom_distribution() {
+        UPSTREAM_BASE_VERSION
+    } else {
+        current_version()
+    }
+}
+
+fn version_is_newer(latest: &str, comparison: &str) -> bool {
+    let latest_clean = latest.trim_start_matches('v');
+    let comparison_clean = comparison.trim_start_matches('v');
+    match (
+        semver::Version::parse(comparison_clean),
+        semver::Version::parse(latest_clean),
+    ) {
+        (Ok(current), Ok(candidate)) => candidate > current,
+        _ => latest_clean != comparison_clean,
+    }
+}
+
 /// Check for updates, using cache if available.
 ///
 /// Returns the version check result, either from cache or from a fresh API call.
@@ -625,6 +712,7 @@ pub fn check_for_update(force_refresh: bool) -> Result<VersionCheckResult, Versi
 /// Fetch the latest version from GitHub Releases API.
 fn fetch_latest_version() -> Result<VersionCheckResult, VersionCheckError> {
     let current = current_version();
+    let comparison = upstream_comparison_version();
 
     // Use self_update crate to fetch release info
     let releases = self_update::backends::github::ReleaseList::configure()
@@ -641,19 +729,7 @@ fn fetch_latest_version() -> Result<VersionCheckResult, VersionCheckError> {
         .ok_or_else(|| VersionCheckError::ParseError("No releases found".to_string()))?;
 
     let latest_version = latest.version().trim_start_matches('v').to_string();
-    let current_clean = current.trim_start_matches('v');
-
-    // Compare versions using semver
-    let update_available = match (
-        semver::Version::parse(current_clean),
-        semver::Version::parse(&latest_version),
-    ) {
-        (Ok(curr), Ok(lat)) => lat > curr,
-        _ => {
-            // Fallback to string comparison if semver fails
-            latest_version != current_clean
-        }
-    };
+    let update_available = version_is_newer(&latest_version, comparison);
 
     let checked_at = chrono::Utc::now().to_rfc3339();
 
@@ -778,9 +854,24 @@ pub fn format_check_result(result: &VersionCheckResult, use_color: bool) -> Stri
         writeln!(output).ok();
 
         if result.update_available {
+            if is_custom_distribution() {
+                writeln!(
+                    output,
+                    "\x1b[33m✨ Upstream update available.\x1b[0m Integrate and rebuild {DISTRIBUTION_ID}. {}",
+                    custom_decommission_guidance()
+                )
+                .ok();
+            } else {
+                writeln!(
+                    output,
+                    "\x1b[33m✨ Update available!\x1b[0m Run '\x1b[1mdcg update\x1b[0m' to upgrade"
+                )
+                .ok();
+            }
+        } else if is_custom_distribution() {
             writeln!(
                 output,
-                "\x1b[33m✨ Update available!\x1b[0m Run '\x1b[1mdcg update\x1b[0m' to upgrade"
+                "\x1b[32m✓ No newer upstream release.\x1b[0m This custom distribution may still differ from upstream."
             )
             .ok();
         } else {
@@ -792,7 +883,22 @@ pub fn format_check_result(result: &VersionCheckResult, use_color: bool) -> Stri
         writeln!(output).ok();
 
         if result.update_available {
-            writeln!(output, "Update available! Run 'dcg update' to upgrade").ok();
+            if is_custom_distribution() {
+                writeln!(
+                    output,
+                    "Upstream update available. Integrate and rebuild {DISTRIBUTION_ID}. {}",
+                    custom_decommission_guidance()
+                )
+                .ok();
+            } else {
+                writeln!(output, "Update available! Run 'dcg update' to upgrade").ok();
+            }
+        } else if is_custom_distribution() {
+            writeln!(
+                output,
+                "No newer upstream release. This custom distribution may still differ from upstream."
+            )
+            .ok();
         } else {
             writeln!(output, "You're up to date!").ok();
         }
@@ -842,9 +948,25 @@ pub fn get_update_notice(use_color: bool) -> Option<String> {
 
     // Format a subtle notice
     let notice = if use_color {
+        if is_custom_distribution() {
+            format!(
+                "\x1b[33m!\x1b[0m A new upstream dcg version is available: {} -> {}\n  Integrate and rebuild {DISTRIBUTION_ID}. {}",
+                cached.current_version,
+                cached.latest_version,
+                custom_decommission_guidance()
+            )
+        } else {
+            format!(
+                "\x1b[33m!\x1b[0m A new version of dcg is available: {} -> {}\n  Run '\x1b[1mdcg update\x1b[0m' to upgrade",
+                cached.current_version, cached.latest_version
+            )
+        }
+    } else if is_custom_distribution() {
         format!(
-            "\x1b[33m!\x1b[0m A new version of dcg is available: {} -> {}\n  Run '\x1b[1mdcg update\x1b[0m' to upgrade",
-            cached.current_version, cached.latest_version
+            "! A new upstream dcg version is available: {} -> {}\n  Integrate and rebuild {DISTRIBUTION_ID}. {}",
+            cached.current_version,
+            cached.latest_version,
+            custom_decommission_guidance()
         )
     } else {
         format!(
@@ -1150,8 +1272,42 @@ mod tests {
         };
 
         let output = format_check_result(&result, false);
-        assert!(output.contains("You're up to date"));
+        assert!(output.contains("No newer upstream release"));
+        assert!(output.contains("custom distribution may still differ"));
         assert!(output.contains("1.0.0"));
+    }
+
+    #[test]
+    fn cache_from_another_binary_version_is_stale() {
+        assert!(cache_matches_running_version("1.2.3", "1.2.3"));
+        assert!(!cache_matches_running_version(
+            "0.6.7",
+            "0.6.9-blueprint.spool.1"
+        ));
+    }
+
+    #[test]
+    fn fork_prerelease_suffix_does_not_make_its_upstream_base_look_newer() {
+        assert!(
+            semver::Version::parse("0.6.9").unwrap()
+                > semver::Version::parse("0.6.9-blueprint.spool.1").unwrap(),
+            "this is the SemVer trap the fork comparison must avoid"
+        );
+        assert_eq!(upstream_comparison_version(), "0.6.9");
+        assert!(!version_is_newer("0.6.9", upstream_comparison_version()));
+        assert!(version_is_newer("0.6.10", upstream_comparison_version()));
+    }
+
+    #[test]
+    fn custom_decommission_guidance_is_platform_correct() {
+        let unix = custom_decommission_guidance_for(false);
+        assert!(unix.contains("dcg update --allow-upstream"));
+        assert!(unix.contains("intentionally replace"));
+
+        let windows = custom_decommission_guidance_for(true);
+        assert!(windows.contains("pinned upstream installer"));
+        assert!(windows.contains("refuses self-replacement"));
+        assert!(!windows.contains("dcg update --allow-upstream"));
     }
 
     #[test]
@@ -1166,8 +1322,8 @@ mod tests {
         };
 
         let output = format_check_result(&result, false);
-        assert!(output.contains("Update available"));
-        assert!(output.contains("dcg update"));
+        assert!(output.contains("Upstream update available"));
+        assert!(output.contains(custom_decommission_guidance()));
     }
 
     #[test]

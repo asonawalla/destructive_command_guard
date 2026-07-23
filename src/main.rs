@@ -487,6 +487,17 @@ fn print_version() {
         format!("dcg v{PKG_VERSION}").cyan().bold(),
         "│".bright_black()
     );
+    if destructive_command_guard::update::is_custom_distribution() {
+        eprintln!(
+            "  {}     {} {} {}",
+            "│".bright_black(),
+            "Distribution:".bright_black(),
+            destructive_command_guard::update::DISTRIBUTION_ID
+                .cyan()
+                .bold(),
+            "│".bright_black()
+        );
+    }
     eprintln!(
         "  {}                                         {}",
         "│".bright_black(),

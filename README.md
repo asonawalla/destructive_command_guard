@@ -6,31 +6,42 @@
 
 <div align="center">
 
-[![Coverage](https://img.shields.io/codecov/c/github/Dicklesworthstone/destructive_command_guard?label=coverage)](https://codecov.io/gh/Dicklesworthstone/destructive_command_guard)
+[![Upstream coverage](https://img.shields.io/codecov/c/github/Dicklesworthstone/destructive_command_guard?label=upstream%20coverage)](https://codecov.io/gh/Dicklesworthstone/destructive_command_guard)
 [![License: custom](https://img.shields.io/badge/license-custom-blue.svg)](LICENSE)
 
 </div>
 
 A high-performance hook for AI coding agents that blocks destructive commands before they execute, protecting your work from accidental deletion across Claude Code, Codex CLI, Gemini CLI, Copilot CLI, VS Code Copilot Chat, Cursor, Hermes Agent, Grok (xAI), and related tools.
 
+> [!IMPORTANT]
+> This branch is the maintained
+> [`blueprint-audiences/destructive_command_guard`](https://github.com/blueprint-audiences/destructive_command_guard)
+> distribution. It replaces FrankenSQLite history writes with bundled stock
+> SQLite plus a durable per-event spool. Upstream installers and a normal
+> `dcg update` are not the install path for this build. Read the
+> [decision record](docs/adr-003-stock-sqlite-history-spool.md) and
+> [fork maintenance runbook](docs/fork-maintenance.md) before installing,
+> updating, or rolling it back.
+
 **Supported:** [Claude Code](https://claude.ai/code), [Codex CLI 0.125.0+](https://github.com/openai/codex), [Gemini CLI](https://github.com/google-gemini/gemini-cli), [GitHub Copilot CLI](https://docs.github.com/en/copilot/concepts/agents/coding-agent/about-hooks), [VS Code Copilot Chat](https://code.visualstudio.com/docs/agent-customization/hooks), [Cursor IDE](https://cursor.com), [Hermes Agent](https://github.com/NousResearch/hermes-agent), [Grok (xAI)](https://x.ai/news/grok-build-cli) (native `~/.grok/hooks/` plus Claude compatibility layer), [Antigravity CLI (`agy`)](https://antigravity.google) (native `~/.gemini/config/hooks.json` via `dcg install --agy`), [OpenCode](https://opencode.ai) (via [community plugin](https://github.com/aspiers/ai-config/blob/main/.config/opencode/plugins/dcg-guard.js)), [Pi](https://github.com/earendil-works/pi) (via [extension recipe](docs/pi-integration.md)), [Aider](https://aider.chat/) (limited—git hooks only), [Continue](https://continue.dev) (detection only)
 
 <div align="center">
-<h3>Quick Install</h3>
+<h3>Fork Install</h3>
+
+<p><strong>Build this fork from a reviewed commit; no fork release artifacts are currently published.</strong></p>
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/destructive_command_guard/main/install.sh?$(date +%s)" | bash -s -- --easy-mode
+git clone https://github.com/blueprint-audiences/destructive_command_guard.git
+cd destructive_command_guard
+git fetch origin fix/vanilla-sqlite-history-spool
+git checkout --detach <APPROVED_FULL_COMMIT_SHA>
+test "$(git rev-parse HEAD)" = "<APPROVED_FULL_COMMIT_SHA>"
+test -z "$(git status --porcelain)"
+cargo build --locked --release
+./target/release/dcg --version
 ```
 
-<p><em>Works on Linux, macOS, and Windows via WSL. Auto-detects your platform, downloads the right binary, and configures supported agent hooks including Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, VS Code Copilot Chat (through VS Code's Claude-hook compatibility), Cursor IDE, Hermes Agent, and Grok (xAI) (via <code>dcg install --grok</code> for a native <code>~/.grok/hooks/dcg.json</code>, or via the Claude compatibility layer automatically picked up by Grok). For native Windows, use the PowerShell installer below.</em></p>
-
-<h4>Windows (native, PowerShell)</h4>
-
-```powershell
-& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/Dicklesworthstone/destructive_command_guard/main/install.ps1"))) -EasyMode -Verify
-```
-
-<p><em>Installs native <code>dcg.exe</code>, verifies the mandatory SHA256 checksum, verifies the release's long-lived minisign signature when <code>minisign</code> is available, and verifies Sigstore/cosign provenance when both <code>cosign</code> and a trusted bundle are available. It adds dcg to your User <code>PATH</code> (<code>-EasyMode</code>), runs a self-test (<code>-Verify</code>), and configures detected agent hooks for Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor IDE, and Hermes Agent. Copilot is configured at the user level under <code>%COPILOT_HOME%\hooks</code> (or <code>%USERPROFILE%\.copilot\hooks</code>) so every workspace is protected. On Windows the <code>windows.filesystem</code> and <code>windows.system</code> packs are on by default, so <code>del /s</code>, <code>rd /s</code>, <code>Remove-Item -Recurse</code> (with or without <code>-Force</code>), <code>format</code>, and <code>vssadmin delete shadows</code> are blocked out of the box. Pin a version with <code>-Version vX.Y.Z</code>; use <code>-RequireMinisign</code> to fail closed if the sidecar or verifier is unavailable.</em></p>
+<p><em>Confirm that stderr identifies <code>blueprint-audiences/destructive_command_guard</code>, then follow the <a href="docs/fork-maintenance.md#build-and-install-the-fork">atomic install procedure</a>. The upstream Unix and PowerShell installers install the upstream distribution, not this fork.</em></p>
 </div>
 
 ---
@@ -790,58 +801,17 @@ protocol supports it and otherwise blocks.
 
 ## Installation
 
-### Quick Install (Recommended)
+The supported path for this branch is a locked release build from a recorded
+fork commit, followed by the staged replacement procedure in
+[the maintenance runbook](docs/fork-maintenance.md#build-and-install-the-fork).
+The short source-build commands are also shown at the top of this README.
 
-The easiest way to install is using the install script, which downloads a prebuilt binary for your platform:
-
-```bash
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/destructive_command_guard/main/install.sh?$(date +%s)" | bash -s -- --easy-mode
-```
-
-Easy mode auto-detects your platform, downloads the right binary, verifies SHA256 checksums, configures all supported AI agent hooks (Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor IDE, Hermes Agent, Aider), and updates your PATH. For Codex CLI 0.125.0+, the installer merges a `PreToolUse` Bash hook into `~/.codex/hooks.json`; invalid JSON or malformed existing Codex hook shapes are left unchanged and reported instead of being overwritten.
-
-**Other options:**
-
-Interactive mode (prompts for each step):
-
-```bash
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/destructive_command_guard/main/install.sh?$(date +%s)" | bash
-```
-
-Install specific version:
-
-```bash
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/destructive_command_guard/main/install.sh?$(date +%s)" | bash -s -- --version v0.6.9
-```
-
-Install to /usr/local/bin (system-wide, requires sudo):
-
-```bash
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/destructive_command_guard/main/install.sh?$(date +%s)" | sudo bash -s -- --system
-```
-
-Build from source instead of downloading binary:
-
-```bash
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/destructive_command_guard/main/install.sh?$(date +%s)" | bash -s -- --from-source
-```
-
-Download/install only (skip agent hook configuration):
-
-```bash
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/destructive_command_guard/main/install.sh?$(date +%s)" | bash -s -- --no-configure
-```
-
-> **Note:** If you have [gum](https://github.com/charmbracelet/gum) installed, the installer will use it for fancy terminal formatting.
-
-The installer verifies each adjacent `.minisig` with the embedded release public
-key when `minisign` is available. A present but invalid signature is always fatal;
-`--require-minisign` also makes a missing sidecar or verifier fatal. The pinned key
-ID is `36B847D11BA5A0D0`. Trusted Sigstore cosign bundles are checked independently
-when available (manual releases may omit an Actions-OIDC bundle), and the SHA256
-checksum remains mandatory. The installer falls back to building from source if
-no prebuilt is available and removes the legacy Python predecessor
-(`git_safety_guard.py`) if present.
+> [!WARNING]
+> The repository still contains upstream `install.sh` and `install.ps1` for
+> upstream compatibility. Those scripts and all installers fetched from
+> `Dicklesworthstone/destructive_command_guard` install the upstream
+> distribution. They do not build or preserve this fork's stock-SQLite history
+> implementation.
 
 <details>
 <summary>Agent-specific notes</summary>
@@ -860,9 +830,12 @@ no prebuilt is available and removes the legacy Python predecessor
 
 </details>
 
-> **Recommended:** After installing, run `dcg setup` to add a [shell startup check](#hook-silently-removed-recommended-add-shell-startup-check) that warns you if the dcg hook is ever silently removed from `~/.claude/settings.json`.
+> **Upstream distributions only:** `dcg setup` writes a PATH-resolved hook. Do
+> not use `dcg install` or `dcg setup` to deploy this fork. Merge the verified
+> absolute fork path manually as described in the
+> [maintenance runbook](docs/fork-maintenance.md#build-and-install-the-fork).
 
-### From source (Rust 1.95+; pinned nightly recommended)
+### From this fork's source (Rust 1.95+; pinned nightly recommended)
 
 The locked dependency graph requires Rust 1.95 or newer. Release builds use the
 repository's known-good `nightly-2026-06-06` pin; the included
@@ -872,39 +845,64 @@ repository's known-good `nightly-2026-06-06` pin; the included
 # Install the release toolchain if you don't have it
 rustup toolchain install nightly-2026-06-06
 
-# Install the tagged source reproducibly
-cargo +nightly-2026-06-06 install --locked --git https://github.com/Dicklesworthstone/destructive_command_guard --tag v0.6.9 destructive_command_guard
+# Build the maintained history branch from a reviewed commit
+git clone https://github.com/blueprint-audiences/destructive_command_guard.git
+cd destructive_command_guard
+git fetch origin fix/vanilla-sqlite-history-spool
+git checkout --detach <APPROVED_FULL_COMMIT_SHA>
+test "$(git rev-parse HEAD)" = "<APPROVED_FULL_COMMIT_SHA>"
+test -z "$(git status --porcelain)"
+cargo +nightly-2026-06-06 build --locked --release
 ```
 
 ### Manual build
 
 ```bash
-git clone https://github.com/Dicklesworthstone/destructive_command_guard
+git clone https://github.com/blueprint-audiences/destructive_command_guard
 cd destructive_command_guard
+git fetch origin fix/vanilla-sqlite-history-spool
+git checkout --detach <APPROVED_FULL_COMMIT_SHA>
+test "$(git rev-parse HEAD)" = "<APPROVED_FULL_COMMIT_SHA>"
+test -z "$(git status --porcelain)"
 # rust-toolchain.toml automatically selects the pinned release nightly
-cargo build --release
-cp target/release/dcg ~/.local/bin/
+cargo build --locked --release
+./target/release/dcg --version
 ```
+
+Do not copy the binary into a live hook path until its distribution identity,
+commit, and checksum are recorded. The
+[maintenance runbook](docs/fork-maintenance.md#build-and-install-the-fork)
+contains the backup, atomic replacement, and post-install checks.
 
 ## Updating
 
-Run the built-in updater to re-run the installer for your platform:
+Update checks still compare this build with upstream releases:
+
+```bash
+dcg update --check
+```
+
+When upstream advances, integrate the selected release with the
+ancestry-preserving merge procedure, run the fork verification gate, and
+install a newly built binary. A mutating `dcg update` intentionally
+refuses to replace this custom distribution:
 
 ```bash
 dcg update
+# error: custom distribution; follow docs/fork-maintenance.md
 ```
 
-Optional flags mirror the installer scripts (examples):
+`dcg update --allow-upstream` is an explicit decommission switch. It pins and
+runs an upstream installer and therefore removes the fork's history behavior;
+it is not a fork update. A running Windows executable refuses this path; close
+dcg and use a pinned upstream installer directly if decommissioning there. See
+[Maintaining the fork](docs/fork-maintenance.md) for upstream sync, history
+compatibility, and rollback procedures.
 
-```bash
-dcg update --version v0.6.9
-dcg update --system
-dcg update --verify
-```
+### Upstream prebuilt binaries (not this fork)
 
-You can always re-run `install.sh` / `install.ps1` directly if preferred.
-
-### Prebuilt Binaries
+The following artifacts belong to the upstream distribution and do not contain
+the fork's history changes. They are listed only as upstream reference material.
 
 Prebuilt binaries are available for:
 - Linux x86_64, statically linked with musl (`x86_64-unknown-linux-musl`)
@@ -933,6 +931,13 @@ omit that bundle; the per-artifact SHA256 checksum remains mandatory in either c
 
 ## Uninstalling
 
+The commands below invoke the upstream uninstallers. Before using either one
+against a fork installation, preserve the live binary, configuration, resolved
+history database, WAL/SHM siblings, and entire spool. Do not assume the legacy
+compatibility path `~/.config/dcg/history.db` is active or rely on
+`--keep-history`; follow the
+[history rollback procedure](docs/fork-maintenance.md#rollback-and-recovery).
+
 Remove dcg and all its hooks from AI agents:
 
 ```bash
@@ -951,7 +956,10 @@ The Unix uninstaller:
 - Removes configuration (`~/.config/dcg/`) and history (`~/.local/share/dcg/`)
 - Prompts for confirmation before making changes
 
-The PowerShell uninstaller removes the Windows `dcg.exe` binary, the exact User PATH entry added by `install.ps1`, dcg hooks from Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor IDE, Hermes Agent, Grok, and Antigravity (`agy`), plus dcg configuration/history directories.
+The PowerShell uninstaller removes the Windows `dcg.exe` binary, the exact User
+PATH entry added by `install.ps1`, and dcg-owned hook entries. Its conventional
+cleanup paths are not proof that a platform-native or custom database/spool was
+removed or preserved; resolve and snapshot fork history explicitly first.
 
 Options:
 - `--yes` - Skip confirmation prompt
@@ -960,6 +968,10 @@ Options:
 - `--purge` - Remove everything (overrides keep flags)
 
 ## Claude Code Configuration
+
+The bare `dcg` example below is for the upstream distribution. For this fork,
+use the verified absolute executable path and follow the ownership-preserving
+merge procedure in the maintenance runbook.
 
 Add to `~/.claude/settings.json`:
 
@@ -972,7 +984,7 @@ Add to `~/.claude/settings.json`:
         "hooks": [
           {
             "type": "command",
-            "command": "dcg"
+            "command": "/absolute/path/to/verified/dcg"
           }
         ]
       }
@@ -986,8 +998,9 @@ Add to `~/.claude/settings.json`:
 ## Codex CLI Configuration
 
 Codex CLI 0.125.0+ supports stable `PreToolUse` hooks. The installer writes or
-merges this automatically, but the manual configuration lives at
-`~/.codex/hooks.json`:
+merges this automatically for the upstream distribution; do not use it for the
+fork. Merge the verified fork's absolute path into `~/.codex/hooks.json` while
+preserving coexisting entries:
 
 ```json
 {
@@ -998,7 +1011,7 @@ merges this automatically, but the manual configuration lives at
         "hooks": [
           {
             "type": "command",
-            "command": "dcg"
+            "command": "umask 077 && exec /absolute/path/to/verified/dcg"
           }
         ]
       }
@@ -1025,7 +1038,7 @@ Add to `~/.gemini/settings.json`:
           {
             "name": "dcg",
             "type": "command",
-            "command": "dcg",
+            "command": "/absolute/path/to/verified/dcg",
             "timeout": 5000
           }
         ]
@@ -1569,9 +1582,18 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install dcg
+      - name: Build the approved dcg fork commit
+        env:
+          DCG_FORK_SHA: <APPROVED_FULL_COMMIT_SHA>
         run: |
-          curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/destructive_command_guard/main/install.sh" | bash
+          rustup toolchain install nightly-2026-06-06 --profile minimal
+          git clone --no-checkout https://github.com/blueprint-audiences/destructive_command_guard.git "$RUNNER_TEMP/dcg-fork"
+          git -C "$RUNNER_TEMP/dcg-fork" checkout --detach "$DCG_FORK_SHA"
+          test "$(git -C "$RUNNER_TEMP/dcg-fork" rev-parse HEAD)" = "$DCG_FORK_SHA"
+          test -z "$(git -C "$RUNNER_TEMP/dcg-fork" status --porcelain)"
+          (cd "$RUNNER_TEMP/dcg-fork" && cargo +nightly-2026-06-06 build --locked --release)
+          install -d -m 0755 "$HOME/.local/bin"
+          install -m 0755 "$RUNNER_TEMP/dcg-fork/target/release/dcg" "$HOME/.local/bin/dcg"
           echo "$HOME/.local/bin" >> $GITHUB_PATH
 
       - name: Scan changed files
@@ -1586,8 +1608,17 @@ jobs:
 ```yaml
 scan:
   stage: test
+  variables:
+    DCG_FORK_SHA: <APPROVED_FULL_COMMIT_SHA>
   script:
-    - curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/destructive_command_guard/main/install.sh" | bash
+    - rustup toolchain install nightly-2026-06-06 --profile minimal
+    - git clone --no-checkout https://github.com/blueprint-audiences/destructive_command_guard.git /tmp/dcg-fork
+    - git -C /tmp/dcg-fork checkout --detach "$DCG_FORK_SHA"
+    - test "$(git -C /tmp/dcg-fork rev-parse HEAD)" = "$DCG_FORK_SHA"
+    - test -z "$(git -C /tmp/dcg-fork status --porcelain)"
+    - cargo +nightly-2026-06-06 build --locked --release --manifest-path /tmp/dcg-fork/Cargo.toml
+    - install -d -m 0755 "$HOME/.local/bin"
+    - install -m 0755 /tmp/dcg-fork/target/release/dcg "$HOME/.local/bin/dcg"
     - ~/.local/bin/dcg scan --git-diff origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME..HEAD --fail-on error
   rules:
     - if: $CI_MERGE_REQUEST_ID
@@ -2327,7 +2358,12 @@ This hook assumes the AI agent is **well-intentioned but fallible**. It's design
 
 Claude Code can silently remove the dcg hook when it rewrites `~/.claude/settings.json`. This means you may lose protection without any warning.
 
-**Automatic setup** -- `dcg setup` installs the hook *and* offers to add a shell startup check:
+> **Maintained fork:** do not use the PATH-based automation below. Validate the
+> exact absolute fork command with the procedure in
+> [`docs/fork-maintenance.md`](docs/fork-maintenance.md#build-and-install-the-fork).
+> The following setup command and shell snippet describe upstream behavior.
+
+**Upstream automatic setup** -- `dcg setup` installs the hook *and* offers to add a shell startup check:
 
 ```bash
 dcg setup               # Interactive — prompts before modifying RC files

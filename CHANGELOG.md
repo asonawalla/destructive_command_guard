@@ -13,6 +13,25 @@ Repository: <https://github.com/Dicklesworthstone/destructive_command_guard>
 
 ## Unreleased
 
+### Maintained fork distribution
+
+- Replace `fsqlite` with bundled stock SQLite and serialize database writes
+  through crash-safe, immutable per-event spool files. The v7 migration keeps
+  canonical rows, identifiers, and foreign-key relationships, preserves a raw
+  pre-migration database backup, and rebuilds derived FTS state with stock
+  SQLite.
+- Identify builds as `blueprint-audiences/destructive_command_guard`. Upstream
+  release checks remain enabled, while the upstream-installing `dcg update`
+  path refuses to replace the fork unless the operator explicitly passes
+  `--allow-upstream`. Updater-managed rollback is also disabled because its
+  legacy metadata does not authenticate a backup's distribution or checksum;
+  fork rollback uses a separately verified retained binary. Checks compare
+  upstream releases with the recorded `0.6.9` upstream base, avoiding a false
+  update notice caused by the fork's SemVer prerelease suffix.
+- Add `docs/adr-003-stock-sqlite-history-spool.md` and
+  `docs/fork-maintenance.md` for rationale, installation, upstream sync,
+  recovery, and rollback.
+
 ### Packs
 
 - **Close the PowerShell .NET recursive-delete false negative (#222).**
